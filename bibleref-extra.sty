@@ -122,17 +122,17 @@
 \newif\ifbrx@fisd
 \newcommand*{\brx@testfisd}[1]{\brx@fisdfalse\brx@testfisd@#1\relax}
 \def\brx@testfisd@#1#2\relax{%
-  \ifx#10 \brx@fisdtrue
-  \else \ifx#11 \brx@fisdtrue
-  \else \ifx#12 \brx@fisdtrue
-  \else \ifx#13 \brx@fisdtrue
-  \else \ifx#14 \brx@fisdtrue
-  \else \ifx#15 \brx@fisdtrue
-  \else \ifx#16 \brx@fisdtrue
-  \else \ifx#17 \brx@fisdtrue
-  \else \ifx#18 \brx@fisdtrue
-  \else \ifx#19 \brx@fisdtrue
-  \else \brx@fisdfalse
+  \ifx#10\brx@fisdtrue
+  \else\ifx#11\brx@fisdtrue
+  \else\ifx#12\brx@fisdtrue
+  \else\ifx#13\brx@fisdtrue
+  \else\ifx#14\brx@fisdtrue
+  \else\ifx#15\brx@fisdtrue
+  \else\ifx#16\brx@fisdtrue
+  \else\ifx#17\brx@fisdtrue
+  \else\ifx#18\brx@fisdtrue
+  \else\ifx#19\brx@fisdtrue
+  \else\brx@fisdfalse
   \fi\fi\fi\fi\fi\fi\fi\fi\fi\fi
 }
 
@@ -151,14 +151,14 @@
   \brx@hasqscan #1\relax\relax\relax\relax\relax\relax\relax\relax\relax
 }
 \def\brx@hasqscan#1#2#3#4#5#6#7#8\relax{%
-  \ifx#1Q \brx@hasqtrue \fi
-  \ifx#2Q \brx@hasqtrue \fi
-  \ifx#3Q \brx@hasqtrue \fi
-  \ifx#4Q \brx@hasqtrue \fi
-  \ifx#5Q \brx@hasqtrue \fi
-  \ifx#6Q \brx@hasqtrue \fi
-  \ifx#7Q \brx@hasqtrue \fi
-  \ifx#8Q \brx@hasqtrue \fi
+  \ifx#1Q\brx@hasqtrue\fi
+  \ifx#2Q\brx@hasqtrue\fi
+  \ifx#3Q\brx@hasqtrue\fi
+  \ifx#4Q\brx@hasqtrue\fi
+  \ifx#5Q\brx@hasqtrue\fi
+  \ifx#6Q\brx@hasqtrue\fi
+  \ifx#7Q\brx@hasqtrue\fi
+  \ifx#8Q\brx@hasqtrue\fi
 }
 
 % \brx@qumrantry {token} : register {token} as a Qumran book if (and only if)
