@@ -5,9 +5,21 @@ cite pseudepigraphal, **Qumran**, and patristic texts inline with the same
 `\bref` entry point they already use for canonical books, and have them indexed
 under proper headings (e.g. **Qumran**) exactly like any other book.
 
-This is a small, self-contained extension package. It depends only on the stock
-`bibleref`, `bibleref-parse`, and `bibleref-sbl` packages (already in TeX Live)
-and is intended to be maintainable as a candidate for upstreaming.
+Every citation is **also** a clickable PDF hyperlink — styled as **plain text**
+(no colour, underline, or box, even under `colorlinks=true`) — and a **PDF hover
+tooltip** showing the verse text. Each item in a list gets its own independent
+link and tooltip; the semicolons, spaces, and `cf.` prefixes stay plain text
+outside the link rectangles.
+
+Links are routed to **Logos** (default), **Biblia**, or **BibleGateway**; Qumran
+shelf marks always route to a **Logos search** (Biblia/BibleGateway do not host
+Dead Sea Scrolls). Tooltip verse text comes from an **offline** JSON cache —
+**no network access at compile time, ever.**
+
+It is a small, self-contained extension package. It depends only on stock TeX
+Live packages (`bibleref`, `bibleref-parse`, `bibleref-sbl`, `xstring`,
+`kvoptions`, `etoolbox`, `hyperref`, `pdfcomment`) plus its own offline Lua
+engine (`bibleref-extra.lua`) and verse cache (`bibleref-verses.json`).
 
 ---
 
@@ -18,13 +30,50 @@ and is intended to be maintainable as a candidate for upstreaming.
 | Cite a **named** non-canonical book (`1 Clement`, `1 Enoch`, `1QS`, `11QTempl`) with its SBL abbreviation | Registered once via `\brx@newbook`; `\bref` and `\ibibleverse` then treat it like a canonical book. |
 | Cite an **anonymous Qumran shelf mark** (`4Q413`, `4Q521`, `11Q5`, …) with no per-document setup | Detected by rule (digit + capital `Q`) and **auto-registered on the fly**; cited via `\qref`; indexed under **Qumran**. |
 | **Index** all of the above under stable, auto-numbered headings | Each book is filed under a category (`qumran`, `stl`, `cf`) with an auto-assigned entry number. |
+| **Click any citation** to open it in an online Bible app | Each `\bref`/`\qref` item is wrapped in `\href{<provider URL>}{…}`, styled as plain text. |
+| **Hover any citation** to read the verse | Each item carries a `\pdftooltip{…}{<verse text>}`; text from the offline cache, with a helpful fallback. |
 
-**The author never registers anything.** `\bref` is the single entry point; Qumran
-marks just work.
+**The author never registers anything and never touches the network.** `\bref` is
+the single entry point; Qumran marks just work; links and tooltips are automatic.
 
 ---
 
-## 2. The two entry points
+## 2. Configuration
+
+### Package options (defaults in parentheses)
+
+```latex
+\usepackage[
+  provider=logos,      % logos | biblia | biblegateway     (default: logos)
+  translation=ESV,     % ESV, NRSV, LEB, NIV, ...          (default: ESV)
+  tooltip=true,        % hover tooltip on every citation   (default: true)
+  links=true,          % clickable links                   (default: true)
+  hidelinks=true       % style links as plain text         (default: true)
+]{bibleref-extra}
+```
+
+### Runtime switching
+
+```latex
+\brxsetup{provider=biblia, translation=LEB}   % switch provider mid-document
+\brxsetup{links=false}                          % plain text, no links
+\brxsetup{tooltip=false}                        % links only, no hover text
+```
+`\brxsetup{…}` sets the options and re-initialises the Lua engine (re-reading the
+verse cache), so it can be called from anywhere in the document.
+
+### Load order (important)
+
+- Load `hyperref` (with your options) **before** `bibleref-extra` to avoid an
+  option clash. This package loads `hyperref` and `pdfcomment` itself when they
+  are not already loaded.
+- Load `bibleref-extra` after `bibleref`, `bibleref-parse`, `bibleref-sbl`.
+- **Links and tooltips require LuaTeX.** Under another engine the package still
+  loads and citations render as plain text (a warning explains why).
+
+---
+
+## 3. The two entry points
 
 ### `\bref{…}` — the router (lives in this package)
 
@@ -36,12 +85,13 @@ marks just work.
 
 It preserves the stock `\bref` dispatch (`s` → `\pibiblechvs`, `o` →
 `\pibiblevs`, plain → `\pibibleverse`) for the standard runs, and inserts the
-book's `\BRchsep` between items.
+book's `\BRchsep` between items. **Every item is individually wrapped as its own
+link + tooltip** (see §5).
 
 ```latex
 \bref{Gen. 1:1}                 % standard
 \bref{1QS 23:1}                 % Qumran -> \qref
-\bref{Gen. 1:1; 1QS 23:1; Num 17:12}   % mixed: standard run, Qumran, standard run
+\bref{Gen. 1:1; 1QS 23:1; Num 17:12}   % mixed: standard, Qumran, standard
 ```
 
 ### `\qref{…}` — the Qumran command (lives in this package)
@@ -51,11 +101,12 @@ reference, it:
 
 1. **Splits** the argument into *shelf mark* + *reference* (e.g. `4Q413 32:1`
    → shelf `4Q413`, ref `32:1`; bare `4Q521` → shelf `4Q521`, no ref) — via
-   **xstring** (see §7, item 8).
+   **xstring** (§8, item 8).
 2. **Registers** the shelf mark on the fly if it is not already known
    (idempotent; named texts like `1QS`/`11QTempl` keep their aliases).
 3. **Renders** as `\ibibleverse{<shelf>}(<ref>)` (bare: `\ibibleverse{<shelf>}`).
 4. **Indexes** it under **Qumran** via the existing `\@bible@verse` hook.
+5. **Wraps** the whole thing as its own link + tooltip (§5).
 
 ```latex
 \qref{4Q413 32:1}   % ->  4Q413 32:1
@@ -68,19 +119,23 @@ rendering or registration logic itself.
 
 ---
 
-## 3. Architecture
+## 4. Architecture
 
 ```
 \bref{ARG}
   └─ router: split ARG on ";", walk items in reading order
-       ├─ standard run ──> \pibibleverse / \pibiblevs / \pibiblechvs   (stock pipeline)
-       └─ Qumran item  ──> \qref{item}
-                              ├─ split shelf | ref        (xstring: \IfSubStr + \StrBefore/\StrBehind)
-                              ├─ \ibibleverse{shelf}(ref)
-                              │     └─ \@bible@verse hook ──> \brx@qumrantry
-                              │                                   ├─ register (if unknown)
-                              │                                   ├─ render
-                              │                                   └─ index  (28@Qumran)
+       ├─ standard item ──> \brx@wrapstd
+       │     ├─ \brx@compute  -> brx.compute_link (Lua): URL + tooltip
+       │     ├─ \pibibleverse / \pibiblechvs / \pibiblevs   (stock pipeline)
+       │     └─ \brx@apply    -> {\hypersetup{hidelinks}\pdftooltip{\href{…}{…}}{tip}}
+       └─ Qumran item ───> \qref
+             ├─ split shelf | ref          (xstring: \IfSubStr + \StrBefore/\StrBehind)
+             ├─ \ibibleverse{shelf}(ref)
+             │     └─ \@bible@verse hook ──> \brx@qumrantry
+             │                                   ├─ register (if unknown)   [GLOBAL]
+             │                                   ├─ render
+             │                                   └─ index  (28@Qumran)
+             └─ \brx@apply  -> same link + tooltip wrapper
 ```
 
 **Why pre-route instead of hooking the parser?** The stock parser
@@ -93,16 +148,111 @@ table mis-maps shelf marks (`4Q17 12:1` → "Numbers 1712:1"). So Qumran items
 `11QTempl`, `11Q5`); the reference is the rest. We split on the **first space**
 with **xstring** — an `\IfSubStr` presence gate plus `\StrBefore`/`\StrBehind` —
 not with a character scan: every hand-rolled space test in plain LaTeX/expl3 is
-a dead end (§7, item 7). xstring is already loaded by bibleref and handles
+a dead end (§8, item 7). xstring is already loaded by bibleref and handles
 spaces in strings correctly.
+
+**The link/tooltip layer.** Lua computes **data only** (the destination URL and
+the tooltip text) and emits `\def\brx@url{…}` / `\def\brx@tip{…}`; all
+*rendering* stays in TeX (`\brx@apply`). If the Lua engine is unavailable or an
+item fails to parse, `\brx@apply` degrades to plain text — citations never break.
 
 ---
 
-## 4. The Qumran detection rule
+## 5. Hyperlinks & tooltips
+
+### Plain-text styling
+
+`hidelinks` (on by default) makes every link look like the surrounding prose.
+Because some documents set `colorlinks=true` globally, the wrapper **also**
+enforces it locally with a group-scoped, **valueless** key:
+
+```latex
+{\hypersetup{hidelinks}\href{<URL>}{<rendered>}}
+```
+
+The valueless form (`hidelinks`, not `hidelinks=true`) is what avoids hyperref's
+"Unexpected value" warning. Inside that group hyperref suppresses its colour /
+border / box operations — verified: zero colour ops in the PDF even with
+`colorlinks=true` loaded first.
+
+### Provider URL routing
+
+| Provider | Standard book | Qumran shelf mark |
+|---|---|---|
+| **`logos`** (default) | `https://ref.ly/<Book><Ch>.<Vs>?translation=<Trans>` | `https://app.logos.com/search?q=<Shelf>+<Ref>` |
+| **`biblia`** | `https://biblia.com/bible/<trans-lower>/<Book><Ch>.<Vs>` | → Logos search (Biblia doesn't host DSS) |
+| **`biblegateway`** | `https://www.biblegateway.com/passage/?search=<Full>+<Ch>%3A<Vs>&version=<Trans>` | → Logos search (BibleGateway doesn't host DSS) |
+
+Examples (each a clickable link + tooltip):
+
+| Citation | `logos` | `biblia` | `biblegateway` |
+|---|---|---|---|
+| `Gen 1:1` (ESV) | `ref.ly/Gen1.1?translation=ESV` | `biblia.com/bible/esv/Gen1.1` | `…/passage/?search=Genesis+1%3A1&version=ESV` |
+| `John 3:16-17` (NRSV) | `ref.ly/Jn3.16-17?translation=NRSV` | `biblia.com/bible/nrsv/John3.16-17` | `…/search=John+3%3A16-17&version=NRSV` |
+| `1 Pet 2:9` (LEB) | `ref.ly/1Pet2.9?translation=LEB` | `biblia.com/bible/leb/1Pet2.9` | `…/search=1+Peter+2%3A9&version=LEB` |
+| `1QS 23:1` | `app.logos.com/search?q=1QS+23:1` | *same* | *same* |
+| `4Q521` (bare) | `app.logos.com/search?q=4Q521` | *same* | *same* |
+
+Book-name handling by provider: **logos** uses the SBL abbreviation (spaces
+removed), with a `John → Jn` override (Logos's own code; `ref.ly` resolves both);
+**biblia** uses the book token as written (spaces removed); **biblegateway**
+**expands** to the full name and URL-encodes the colon as `%3A`. An unknown
+`provider` value is safe: it links to `https://example.com` and the fallback
+tooltip says so.
+
+### Tooltip text
+
+`\pdftooltip{\href{…}{…}}{…}` — `\href` is **always** nested inside
+`\pdftooltip`. The tooltip is a clean single line:
+
+- **Cached** → the verse text from `bibleref-verses.json`.
+- **Not cached** → a navigation label, e.g.
+  `[Genesis 1:1 (ESV) — Click to open in Logos]` (standard) or
+  `[1QS 10:2 — Click to open in Logos]` (Qumran). The `—` is a real em dash
+  (U+2014). Hovering is always useful and never fails.
+
+The cache key lookup is forgiving: `Gen. 1:1` / `gen 1:1` / `Genesis 1:1` all
+match a key `Gen 1:1`; `1 Clem. 1:1` matches `1Clem 1:1`; and a chapter-only
+reference falls back to the book-only key.
+
+### Independent links in lists
+
+In `\bref{Gen 1:1; Num 17:12}` each citation is **its own** link and tooltip;
+the `;\ ` separator and any `cf.` prefix are plain text outside the link
+rectangles.
+
+---
+
+## 6. Offline-first design
+
+- **No network at compile time.** `bibleref-extra.lua` reads the verse cache
+  once into memory; every lookup is local.
+- **Verse cache** `bibleref-verses.json` — a flat JSON object mapping a reference
+  key to its text, e.g.
+  ```json
+  {
+    "_meta": { "translation": "ESV", "updated": "2026-11-25" },
+    "Gen 1:1": "In the beginning, God created the heavens and the earth.",
+    "1QS 23:1": "Rule of the Community: column 23, line 1.",
+    "4Q521":  "4Q521: Messianic Apocalypse."
+  }
+  ```
+- **Path resolution (in Lua):** `kpsewhich bibleref-verses.json` (the kpathsea
+  CLI — same search as the `.sty`, current directory first, no network), then a
+  plain local file, then `nil` (the engine simply uses fallback tooltips). A
+  project's `bibleref-verses.json` therefore shadows the one shipped with the
+  package.
+- **Planned helper (not yet written):** `scripts/fetch_verses.py` — an authoring-time
+  utility to pre-populate the cache from a `.tex` file for a chosen translation.
+  It would run at authoring time only, **never** during the build (see §9).
+
+---
+
+## 7. The Qumran detection rule
 
 An item is a Qumran shelf mark **iff its first token starts with a digit AND
 contains a capital `Q`**. Implemented as two bounded, **non-recursive** `\ifx`
-chains (see §7 for why they must stay non-recursive):
+chains (see §8 for why they must stay non-recursive):
 
 - `\brx@testfisd{token}` → true iff the first character is a digit.
 - `\brx@testhasq{token}` → true iff the token contains a `Q`.
@@ -112,7 +262,7 @@ registered identities and nothing is double-registered.
 
 ---
 
-## 5. Index categories
+## 8. Index categories
 
 Categories are registered once; books auto-file and auto-number under them.
 
@@ -126,9 +276,21 @@ These slot between the stock headings owned by `bibleref-sbl`
 (OT `10@`, Deuterocanonical `20@`, NT `30@`). Entries land in
 `<jobname>-ancient-sources.idx` via **imakeidx** (not `makeindex`).
 
+**Stable numbering.** `\brx@newbook` runs the whole registration inside
+`\begingroup\globaldefs=1 … \endgroup` so that the **local** `\def`s made by
+`\addbiblebook` (`br@<name>`), `\brpDefineBook` (`brp@bk@<name>`), and
+`\biblerefmap` (the sort key) all survive to `\printindex`. This matters because
+on-the-fly registration fires *inside* TeX groups (the `\bref` router, the
+`\brx@apply` link wrapper, the `\brp@bookname` / `\@bible@verse` hooks); with
+local defs the `\@ifundefined{br@<name>}` guard would re-pass and the book would
+be **re-filed** (bumping the category counter) on every citation, and the sort
+key would be lost. The global scope fixes all three at once — the index is
+byte-identical to a pre-links build except for the (unavoidable) `hyperref`
+`|hyperxindexformat{\textrm}` marker.
+
 ---
 
-## 6. API
+## 9. API
 
 ### Add a book — one line
 ```latex
@@ -146,9 +308,23 @@ These slot between the stock headings owned by `bibleref-sbl`
 Books are numbered automatically in the order added; you never hand-maintain
 `\biblerefmap` lines or book numbers.
 
+### Populate the verse cache (planned, authoring time)
+
+**Planned, not yet written.** When it lands, `scripts/fetch_verses.py` will scan
+a `.tex` file for `\bref{…}`/`\qref{…}`, fetch each passage's text for a chosen
+translation from a free/open Bible API, and merge the results into
+`bibleref-verses.json`:
+
+```bash
+python3 scripts/fetch_verses.py main.tex --translation ESV --out bibleref-verses.json
+```
+
+Until then, extend the shipped `bibleref-verses.json` by hand — the build itself
+never needs the network.
+
 ---
 
-## 7. Constraints & known issues (read before editing)
+## 10. Constraints & known issues (read before editing)
 
 1. **No recursive `\ifx` self-scans.** A recursive `\ifx#1\relax …` scan trips a
    **LuaTeX 1.24.0 engine bug** ("there is a problem in getting a node, case 3")
@@ -175,59 +351,104 @@ Books are numbered automatically in the order added; you never hand-maintain
    `\ifcat#1 ^^20` on a parameter-held space, and expl3 space-token tests in
    general.
 8. **xstring (the split mechanism) — verified from `xstring.tex` (2026-11-22).**
-   Already loaded by `bibleref` (the package should still
-   `\RequirePackage{xstring}` explicitly). **The `Str*` functions ASSIGN a
-   result; the result is the third argument — they are NOT expandable, never
-   `\edef`-capture them:** `\StrBefore{<string>}{<sub>}{\result}` (L718) ·
-   `\StrBehind{…}{…}{\result}` (L724) · `\StrPosition{…}{…}{\result}`
-   (L959, returns `0` when absent). `\IfSubStr{<string>}{<sub>}{<then>}{<else>}`
-   (L444) branches. (The `*` in xstring's internal `\xs_newmacro*` means an
-   **optional occurrence-number** argument — it does NOT mean expandable.)
-   A space is a first-class, matchable syntax unit (L148–180: the scanner
-   explicitly tests "does #1 begin with a space?"; L186–190 detokenize
-   spaces to catcode 10). When the delimiter is **absent**:
-   `\StrBefore`/`\StrBehind` both return **empty** (not the whole string,
-   L410) → gate on `\IfSubStr{<str>}{ }{…}{…}` for bare shelf marks.
-   **xstring result syntax note:** The assigned result argument in xstring is an
-   **optional bracket argument** `[<macro>]` (e.g. `\StrBefore{str}{ }[\res]`),
-   not a curly-brace argument. Calling `\StrBefore{str}{ }` without brackets
-   prints directly to PDF.
-   The correct split:
-   ```latex
-   \newcommand{\brx@split}[1]{%
-     \IfSubStr{#1}{ }{%
-       \StrBefore{#1}{ }[\brx@shelf]%
-       \StrBehind{#1}{ }[\brx@ref]%
-     }{%
-       \edef\brx@shelf{#1}\edef\brx@ref{}%
-     }%
-   }
-   ```
+   Already loaded by `bibleref`. **The `Str*` functions ASSIGN a result; the
+   result is an optional bracket argument `[<macro>]` — they are NOT
+   expandable, never `\edef`-capture them:** `\StrBefore{<string>}{<sub>}{\res}`
+   (L718) · `\StrBehind{…}{…}{\res}` (L724) · `\StrPosition{…}{…}{\res}` (L959,
+   returns `0` when absent). `\IfSubStr{<string>}{<sub>}{<then>}{<else>}` (L444)
+   branches. A space is a first-class, matchable syntax unit. When the delimiter
+   is **absent**, `\StrBefore`/`\StrBehind` both return **empty** (not the whole
+   string, L410) → gate on `\IfSubStr{<str>}{ }{…}{…}` for bare shelf marks.
+   Calling `\StrBefore{str}{ }` **without** brackets prints directly to PDF.
+9. **Inline `\directlua{…}` chunks must be pure Lua.** TeX token-converts an
+   inline `\directlua` argument, so any stray backslash (a `\csname`, a `\def`,
+   a `\fi`) breaks the chunk. That is why the `.sty` carries a **pure-Lua
+   bootstrap stub** (no backslashes) that degrades to plain text, and why the
+   real engine is loaded from disk with `require("bibleref-extra")`.
+10. **`\brx@reinit` must stay one line.** TeX swallows the end-of-line after a
+    `\fi` (and even a trailing space before it), which would glue the Lua
+    statements together. Keep the `\protected\edef` chunk on a single line with a
+    token (comma / closing paren) after every `\fi`.
+11. **TeX Live 2026 removed the TeX-side `\kpsewhich`.** Do not try to resolve
+    the `.lua` or `.json` path on the TeX side. The engine loads via Lua
+    `require` (kpathsea), and the JSON path is resolved **in Lua**
+    (`resolve_json_path`: `io.popen("kpsewhich …")`, then a local file, then
+    `nil`). The TeX side only carries `\def\brx@jsonpath{}`.
+12. **The em-dash escape is `\226\128\148`.** In **Lua**, `\ddd` is a *decimal*
+    character code (not octal, as in C/TeX), so `\226\128\148` = bytes `E2 80 94`
+    = U+2014 (a valid UTF-8 em dash). The PDF tooltip font is `/TU`, which
+    decodes those bytes as UTF-8 before emitting UTF-16BE — so the sequence must
+    be *valid* UTF-8. The tempting `\226\200\224` is **wrong**: it is bytes
+    `E2 C8 E0`, an *invalid* UTF-8 sequence, and triggers
+    "String contains an invalid utf-8 sequence". Use `\226\128\148`; it is
+    verified to decode to a real U+2014 in the PDF.
+13. **Registration must be `\globaldefs=1` (see §8).** On-the-fly book
+    registration fires inside groups; the local `\def`s from `\addbiblebook`,
+    `\brpDefineBook`, and `\biblerefmap` are otherwise lost at group end,
+    re-filing the book on every citation and losing its index sort key.
 
 ---
 
-## 8. Status (2026-11-22)
+## 11. Status (2026-11-25)
 
-- **Completed & Proven:**
-  1. Shelf/ref split via presence-gated `xstring` (`\brx@split` with `\IfSubStr`, `\StrBefore[...][\res]`, `\StrBehind[...][\res]`).
-  2. `\qref` implemented and verified: produces `\ibibleverse{shelf}(ref)` with adjacent parenthesis for with-ref cases and `\ibibleverse{shelf}` for bare shelf marks.
-  3. `\bref{s o m}` router implemented: splits on `;` using `\DeclareListParser*` from `etoolbox`, walks items in reading order, groups contiguous standard runs (`\pibibleverse`, `\pibiblechvs`, `\pibiblevs`), dispatches Qumran items via `\qref`, separates units with `\BRchsep`, and strips/prints `cf.` prefixes as plain text.
-  4. End-to-end verified with test harness `test-split.tex`: tested single standard, multi-standard, single Qumran, bare Qumran, mixed lists, `cf.` prefixes, star (`*`), and optional argument (`[o]`). Indexing verified under `28@Qumran` and `10@Old Testament`.
-  5. `book_peter/main.tex` updated: deleted duplicate local `\bref` macro, leaving package `\bref` active.
+- **Completed & verified (this round):**
+  1. **Hyperlinks** — every `\bref`/`\qref` item is a clickable `\href`, styled
+     as plain text (verified: zero colour/border/box ops with
+     `colorlinks=true` loaded first).
+  2. **Multi-provider routing** — `logos` (default), `biblia`, `biblegateway`;
+     Qumran → Logos search under all three; unknown provider → safe
+     `example.com`. All 28 harness URIs verified against spec §3.2.
+  3. **Hover tooltips** — 26/26 PDF `/TU` strings decode as valid UTF-16BE;
+     cached verse text and all em-dash fallbacks present (real U+2014).
+  4. **Offline & deterministic** — 100% local; engine test `0 failure(s)`.
+  5. **No regressions** — `test-split.tex` index is byte-identical to the
+     pre-links baseline (22/22 entries, on-the-fly books stable at
+     `4Q413=03 / 4Q17=04 / 4Q521=05`), except the unavoidable
+     `|hyperxindexformat{\textrm}` marker that any `hyperref` load produces.
+  6. **`brx.init` takes six parameters** `(provider, translation,
+     tooltip_enabled, json_path, links, hidelinks)`; the 4-arg spec form still
+     works (`links`/`hidelinks` default on).
 
-## 9. Changelog
+- **Done in prior rounds:** shelf/ref split via presence-gated `xstring`;
+  `\qref`; the `\bref{s o m}` router (star/opt/cf. handling); modular
+  `\brx@newcategory` + `\brx@newbook`; `book_peter/main.tex` deduped.
 
+- **Pending / optional:**
+  - `scripts/fetch_verses.py` — the authoring-time cache populator (§9). Not yet
+    written; the shipped `bibleref-verses.json` already covers the test suite.
+
+---
+
+## 12. Changelog
+
+- **2026-11-25** — Hyperlinks & hover tooltips (v1.1):
+  - New `bibleref-extra.lua` offline engine: reference parsing, provider URL
+    builder (logos / biblia / biblegateway), verse-cache manager, fallback
+    tooltips. Emits `\def\brx@url`/`\def\brx@tip` only — all rendering stays in
+    TeX.
+  - `bibleref-extra.sty` extended: KV options (`provider`, `translation`,
+    `tooltip`, `links`, `hidelinks`), `\RequirePackage{hyperref}` +
+    `pdfcomment`, per-item link/tooltip wrapper (`\brx@compute` /
+    `\brx@apply`), pure-Lua bootstrap stub, `require`-based engine load, one-line
+    `\brx@reinit`, runtime `\brxsetup`.
+  - **Index-stability fix:** `\brx@newbook` now registers under `\globaldefs=1`
+    so `br@<name>` / `brp@bk@<name>` / `\biblerefmap` survive the group — kills
+    the on-the-fly re-filing / number drift and the lost sort key (see §8, §10.13).
+  - New starter `bibleref-verses.json` + `test-links.tex` harness (cases A–E).
+  - Verified: 28 links / 26 widgets, all URIs per spec §3.2, all 26 tooltips
+    valid UTF-16BE (real U+2014), zero stray colour ops, and `test-split.tex`
+    index byte-identical to baseline.
+  - Noted: TeX Live 2026 dropped the TeX-side `\kpsewhich` (engine + JSON now
+    resolved in Lua); em-dash escape is `\226\128\148` (valid UTF-8 → `/TU`).
 - **2026-11-22 (late afternoon)** — Implemented and proven end-to-end:
-  - Correct xstring bracket-assignment API documented and verified (`[macro]`, not `{macro}`).
-  - `\qref` and `\bref` router added to `bibleref-extra.sty`.
-  - Contiguous standard run grouping + `cf.` handling + `s`/`o` dispatch verified.
-  - Harness `test-split.tex` compiles clean with LuaLaTeX; PDF and index confirmed.
-  - `book_peter/main.tex` local `\bref` removed in favor of package implementation.
-- **2026-11-22** — xstring API verified from source: `Str*` functions take the
-  result as an optional bracket argument and assign it; confirmed a space is a matchable syntax unit in xstring's scanner (L148–180).
-- **2026-11-22 (morning)** — Split mechanism settled on **xstring** (already
-  loaded by bibleref); `\ifcat` space-detection retired as a dead end (§7.7);
-  project doc written; `PLAN.md` superseded.
+  correct xstring bracket-assignment API; `\qref` and `\bref` router added;
+  contiguous standard-run grouping + `cf.` handling + `s`/`o` dispatch; harness
+  `test-split.tex` compiles clean; `book_peter/main.tex` local `\bref` removed.
+- **2026-11-22** — xstring API verified from source (`Str*` assign via optional
+  bracket argument; a space is a matchable syntax unit).
+- **2026-11-22 (morning)** — Split mechanism settled on **xstring**;
+  `\ifcat` space-detection retired as a dead end (§10.7); project doc written;
+  `PLAN.md` superseded.
 - **2026-11-19** — Modular non-canonical book registration
   (`\brx@newcategory` + `\brx@newbook`); registered 1 Clement (`cf`),
   1 Enoch + 1QS (`stl`), `11QTempl` (`qumran`).

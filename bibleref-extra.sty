@@ -9,7 +9,26 @@
 %%   \bref{1En 60:1-8}  ->  1 En. 60:1-8
 %%   \bref{1QS 1:1}     ->  1QS 1:1
 %%
-%% Load after bibleref, bibleref-parse and bibleref-sbl.
+%% Every \bref/\qref citation is also a clickable PDF hyperlink, styled as
+%% plain text (no colour, no border, no box -- even under colourlinks=true),
+%% with a PDF hover tooltip showing the verse text. Each item in a list gets
+%% its own independent link + tooltip. Links are routed to:
+%%   * Logos (default)      https://ref.ly/<Book><Ch>.<Vs>?translation=<Trans>
+%%   * Biblia               https://biblia.com/bible/<trans>/<Book><Ch>.<Vs>
+%%   * BibleGateway         https://www.biblegateway.com/passage/?search=...
+%%   * Qumran shelf marks   https://app.logos.com/search?q=<Shelf>+<Ref>
+%%                         (Biblia / BibleGateway do not host DSS shelf marks)
+%%
+%% Tooltip verse text comes from the offline cache bibleref-verses.json
+%% (shipped next to this file, or in the project directory -- the first one
+%% found by kpathsea wins). NO network access at compile time, ever.
+%%
+%% Options (defaults): provider=logos, translation=ESV, tooltip=true,
+%% links=true, hidelinks=true.  Runtime switching: \brxsetup{provider=...}.
+%%
+%% Load after bibleref, bibleref-parse and bibleref-sbl. If you load hyperref
+%% with options, do so BEFORE bibleref-extra: this package loads hyperref and
+%% pdfcomment itself, and loading it first avoids an option clash.
 %%
 %% Adding a book is ONE line -- the 4th argument names the index category the
 %% book belongs to, and it is auto-filed and auto-numbered under that heading:
@@ -22,12 +41,31 @@
 %%   \brx@newbook {4Q525} {4Q525}   {4Q525}          {stl}
 %%
 \NeedsTeXFormat{LaTeX2e}
-\ProvidesPackage{bibleref-extra}[2026/11/19 Non-canonical books for bibleref (SBL abbreviations)]
+\ProvidesPackage{bibleref-extra}[2026/11/25 v1.1 Non-canonical books for bibleref + offline verse links and tooltips]
 
 \RequirePackage{bibleref}
 \RequirePackage{bibleref-parse}
 \RequirePackage{bibleref-sbl}
 \RequirePackage{xstring}
+
+% --- Package options ----------------------------------------------------------
+% family=brx, prefix=brx@opt@  ->  \brx@opt@provider, \ifbrx@opt@tooltip, ...
+\RequirePackage{kvoptions}
+\SetupKeyvalOptions{
+  family=brx,
+  prefix=brx@opt@
+}
+\DeclareStringOption[logos]{provider}       % logos | biblia | biblegateway
+\DeclareStringOption[ESV]{translation}      % ESV, NRSV, LEB, NIV, ...
+\DeclareBoolOption[true]{tooltip}           % hover tooltip on every citation
+\DeclareBoolOption[true]{links}             % clickable links (off = plain text)
+\DeclareBoolOption[true]{hidelinks}         % style links as plain text
+\ProcessKeyvalOptions*
+
+% hyperref must be loadable with the user's options, so if the user has
+% already loaded it (with options) this is a no-op; otherwise we load it.
+\RequirePackage{hyperref}
+\RequirePackage{pdfcomment}
 
 \makeatletter
 
@@ -63,11 +101,28 @@
 % The 4th argument is a category registered by \brx@newcategory above. Books
 % are numbered automatically (01, 02, ...) in the order you add them, so you
 % never hand-maintain \biblerefmap lines or book numbers yourself.
+%
+% WHY \globaldefs=1 around the whole registration: \addbiblebook defines
+% br@<name> with a LOCAL \def, \brpDefineBook does the same for brp@bk@<name>,
+% and \biblerefmap (called by \brx@file) uses a LOCAL \def too. When
+% registration fires inside a TeX group (the \bref router, the \brx@apply link
+% wrapper, or the \brp@bookname / \@bible@verse parse hooks), local defs are
+% discarded at the group end. That has three bad effects:
+%   (a) the \@ifundefined{br@<name>} guard in \brx@qumrantry re-passes, so the
+%       book is RE-FILED (bumping the category counter) on every citation;
+%   (b) \pibibleverse can no longer find the book, so rendering would break;
+%   (c) the \biblerefmap sort key is lost, so the index falls back to the raw
+%       book name instead of the category sort number.
+% Making the whole registration GLOBAL fixes all three: the guard latches (one
+% registration, one counter step), the book stays resolvable, and the sort key
+% survives to \printindex.
 \newcommand*{\brx@newbook}[4]{%
-  \addbiblebook{#1}{#2}%
-  \def\do##1{\brpDefineBook{##1}{#1}}%
-  \docsvlist{#3}%
-  \brx@file{#2}{#4}%
+  \begingroup\globaldefs=1\relax
+    \addbiblebook{#1}{#2}%
+    \def\do##1{\brpDefineBook{##1}{#1}}%
+    \docsvlist{#3}%
+    \brx@file{#2}{#4}%
+  \endgroup
 }
 
 % \brx@paddig {n} : zero-pad a book number to two digits (1 -> 01, 25 -> 25)
@@ -164,12 +219,18 @@
 % \brx@qumrantry {token} : register {token} as a Qumran book if (and only if)
 % it is an unrecognised shelf mark. Idempotent.
 %
-% NOTE on the idiom: we test "is br@<name> defined?" with \@ifundefined{br@#1}.
-% Do NOT use \ifdefined\csname br@#1\endcsname here -- \ifdefined consumes the
+% NOTE on the idiom: we test "is <csname> defined?" with \@ifundefined{...}.
+% Do NOT use \ifdefined\csname ... \endcsname here -- \ifdefined consumes the
 % immediately-following token, which is the \csname PRIMITIVE (always defined,
-% so the test is always true) and leaves `br@#1 \endcsname` in the stream, so
-% every known book leaks a literal `br@<name>` and throws `! Extra \endcsname`.
-% (\@ifundefined{br@#1} tests the real csname by name and branches cleanly.)
+% so the test is always true) and leaves `...\endcsname` in the stream, so
+% every known book leaks a literal name and throws `! Extra \endcsname`.
+% (\@ifundefined{...} tests the real csname by name and branches cleanly.)
+%
+% The outer guard br@<name> latches reliably only because \brx@newbook defines
+% it GLOBALLY (\globaldefs=1). If it were local, the def would be lost when the
+% group that registered the book (the \bref router, \brx@apply, or the parse
+% hooks) ended, the guard would re-pass, and the book would be re-filed --
+% bumping the category counter -- on every citation. See \brx@newbook.
 \newcommand*{\brx@qumrantry}[1]{%
   \@ifundefined{br@#1}{%
     \@ifundefined{brp@bk@#1}{%
@@ -202,10 +263,10 @@
   }%
 }
 
-% \qref {item} : renders and indexes a Qumran shelf mark.
+% \brx@qref@core {item} : renders and indexes a Qumran shelf mark (no link).
 % Bare -> \ibibleverse{shelf}
 % With ref -> \ibibleverse{shelf}(ref)  -- parenthesis adjacent
-\newcommand{\qref}[1]{%
+\newcommand{\brx@qref@core}[1]{%
   \brx@split{#1}%
   \ifx\brx@ref\@empty
     \edef\brx@do{\noexpand\ibibleverse{\brx@shelf}}%
@@ -213,6 +274,13 @@
     \edef\brx@do{\noexpand\ibibleverse{\brx@shelf}(\brx@ref)}%
   \fi
   \brx@do
+}
+
+% \qref {item} : a Qumran shelf mark, wrapped as its own link + tooltip.
+\newcommand{\qref}[1]{%
+  \brx@itemisqumrantrue
+  \brx@compute{#1}%
+  \brx@apply{\brx@qref@core{#1}}%
 }
 
 % Strip cf. prefix if present
@@ -271,36 +339,82 @@
   \fi\fi
 }
 
-\newcommand{\brx@flush@std}{%
-  \ifx\brx@std@run\@empty
+% --- Link + tooltip layer ------------------------------------------------------
+% Lua (bibleref-extra.lua) computes data only: \brx@compute asks it to fill
+% \brx@url and \brx@tip for the current item; TeX does all the rendering in
+% \brx@apply.  (brx.wrap exists in Lua for the spec API and mirrors \brx@apply.)
+%
+% \brx@compute {raw} : inline the raw item text into a long-bracket Lua string
+% and call brx.compute_link.  Synchronous: when \directlua returns, \brx@url /
+% \brx@tip hold this item's data (empty if the engine is unavailable).
+% The reset first matters because a silently-failed chunk (e.g. an active
+% character in the item text) must leave EMPTY values -- never the previous
+% item's URL -- and \brx@apply then degrades to plain text.
+\newcommand{\brx@compute}[1]{%
+  \def\brx@itemraw{#1}%
+  \def\brx@url{}%
+  \def\brx@tip{}%
+  \protected\edef\brx@luacall{%
+    \noexpand\directlua{brx.compute_link([==[\brx@itemraw]==],%
+    \ifbrx@itemisqumran true\else false\fi)}%
+  }%
+  \brx@luacall
+}
+
+% \brx@apply {rendered} : wrap rendered content per the option state.
+%   links off, or Lua unavailable (empty \brx@url)  ->  plain rendered text
+%   tooltip + hidelinks   ->  {\hypersetup{hidelinks}\pdftooltip{\href{...}}{tip}}
+%   tooltip only          ->  \pdftooltip{\href{...}}{tip}
+%   hidelinks only        ->  {\hypersetup{hidelinks}\href{...}{...}}
+%   otherwise             ->  \href{...}{...}
+% \hypersetup{hidelinks} (valueless) is a hyperref key that neutralises
+% colourlinks/borders inside its group; the valueless form avoids hyperref's
+% "Unexpected value" warning that `hidelinks=true' would emit.
+\newcommand{\brx@apply}[1]{%
+  \ifbrx@opt@links
+    \@ifundefined{brx@url}{%
+      #1%
+    }{%
+      \ifx\brx@url\@empty
+        #1%
+      \else
+        \ifbrx@opt@tooltip
+          \ifbrx@opt@hidelinks
+            {\hypersetup{hidelinks}\pdftooltip{\href{\brx@url}{#1}}{\brx@tip}}%
+          \else
+            \pdftooltip{\href{\brx@url}{#1}}{\brx@tip}%
+          \fi
+        \else
+          \ifbrx@opt@hidelinks
+            {\hypersetup{hidelinks}\href{\brx@url}{#1}}%
+          \else
+            \href{\brx@url}{#1}%
+          \fi
+        \fi
+      \fi
+    }%
   \else
-    \ifbrx@emitted \BRchsep \else \brx@emittedtrue \fi
-    \expandafter\brx@dispatch@std\expandafter{\brx@std@run}%
-    \let\brx@std@run\@empty
+    #1%
   \fi
 }
 
+% \brx@wrapstd {item} : compute link data, dispatch, apply the wrapper.
+\newcommand{\brx@wrapstd}[1]{%
+  \brx@compute{#1}%
+  \brx@apply{\brx@dispatch@std{#1}}%
+}
+
+% One list item: strip cf., route to \qref (Qumran) or \brx@wrapstd (standard),
+% with the BRchsep separator BETWEEN items -- each item is its own link.
 \newcommand{\brx@bref@item}[1]{%
   \brx@stripcf{#1}%
   \brx@testqumran{\brx@cleanitem}%
+  \ifbrx@emitted \BRchsep \else \brx@emittedtrue \fi
+  \brx@item@prefix
   \ifbrx@itemisqumran
-    \brx@flush@std
-    \ifbrx@emitted \BRchsep \else \brx@emittedtrue \fi
-    \brx@item@prefix
     \qref{\brx@cleanitem}%
   \else
-    \ifx\brx@item@prefix\@empty
-      \ifx\brx@std@run\@empty
-        \edef\brx@std@run{\unexpanded\expandafter{\brx@cleanitem}}%
-      \else
-        \edef\brx@std@run{\unexpanded\expandafter{\brx@std@run}; \unexpanded\expandafter{\brx@cleanitem}}%
-      \fi
-    \else
-      \brx@flush@std
-      \ifbrx@emitted \BRchsep \else \brx@emittedtrue \fi
-      \brx@item@prefix
-      \brx@dispatch@std{\brx@cleanitem}%
-    \fi
+    \brx@wrapstd{\brx@cleanitem}%
   \fi
 }
 
@@ -315,9 +429,107 @@
     }%
   }%
   \brx@emittedfalse
-  \let\brx@std@run\@empty
   \brx@forsemilist{\brx@bref@item}{#3}%
-  \brx@flush@std
+}
+
+% --- Lua engine wiring ---------------------------------------------------------
+% Inline bootstrap: pure Lua -- no TeX escapes, no cs tokens (an inline
+% \directlua argument is token-converted by TeX, and stray backslashes would
+% break the whole chunk).  It defines the brx table plus a stub compute_link
+% so that a missing/broken bibleref-extra.lua degrades to plain text instead
+% of a fatal error.  The real engine (loaded from disk, normal Lua semantics)
+% overwrites every stub.
+\directlua{
+  brx = {}
+  brx.provider = "logos"
+  brx.translation = "ESV"
+  brx.tooltip = true
+  brx.links = true
+  brx.hidelinks = true
+  brx.cache = {}
+  local brx_bs = string.char(92)
+  function brx.loadfile(path)
+    local f = io.open(path, "r")
+    if not f then
+      print("bibleref-extra: cannot open Lua engine: " .. path)
+      return
+    end
+    local src = f:read("*a")
+    f:close()
+    local loader = loadstring or load
+    local fn, err = loader(src, "bibleref-extra.lua")
+    if not fn then
+      print("bibleref-extra: Lua engine failed to compile: " .. tostring(err))
+      return
+    end
+    local ok, rerr = pcall(fn)
+    if not ok then
+      print("bibleref-extra: Lua engine error: " .. tostring(rerr))
+    end
+  end
+  function brx.init(provider, translation, tooltip_enabled, json_path)
+    brx.provider = provider
+    brx.translation = translation
+    brx.tooltip = tooltip_enabled
+  end
+  function brx.compute_link(raw, is_qumran)
+    tex.sprint(brx_bs .. "makeatletter" .. brx_bs .. "def" .. brx_bs
+      .. "brx@url{}" .. brx_bs .. "makeatother")
+    tex.sprint(brx_bs .. "makeatletter" .. brx_bs .. "def" .. brx_bs
+      .. "brx@tip{}" .. brx_bs .. "makeatother")
+  end
+  function brx.make_url(raw, is_qumran) return "https://example.com" end
+  function brx.get_tooltip(raw, is_qumran) return "Click to open reference" end
+  function brx.wrap(raw, is_qumran, rendered) return rendered end
+}
+
+% --- Load the Lua engine -----------------------------------------------------
+% LuaTeX's `require` resolves `bibleref-extra.lua` through kpathsea -- the
+% current directory shadows the installed trees, exactly like the .sty
+% itself.  (TeX Live 2026 no longer provides a TeX-side \kpsewhich.)
+% A missing or broken engine leaves the stubs in place: citations render
+% as plain text and the note below explains why.
+\ifluatex
+  \directlua{
+    local ok, err = pcall(require, "bibleref-extra")
+    if not ok then
+      print("Package bibleref-extra Warning: could not load "
+            .. "bibleref-extra.lua: " .. tostring(err)
+            .. " -- citations will render as plain text "
+            .. "(links and tooltips disabled)")
+    end
+  }
+\else
+  \PackageWarningNoLine{bibleref-extra}{%
+    LuaTeX is required for hyperlinks and tooltips; \string\bref and%
+    \space \string\qref will render as plain text}%
+\fi
+
+% Offline verse cache: empty here -- the engine resolves the path itself
+% (kpsewhich CLI from Lua, then a local file; see resolve_json_path).
+% A user may still pin an explicit file via \brxsetup if ever exposed.
+\def\brx@jsonpath{}
+
+% \brx@reinit : push the current TeX option state into Lua and (re)initialise
+% the engine, including a fresh read of the verse cache.
+% The chunk is ONE LINE: TeX swallows the end-of-line after a \fi (and even
+% a trailing space before it), which would glue the Lua statements together
+% and break the chunk.  A token after every \fi (comma / closing paren) is
+% safe -- and brx.init takes all five flags, so no second statement exists.
+\newcommand{\brx@reinit}{%
+  \protected\edef\brx@initlua{%
+    \noexpand\directlua{brx.init([==[\brx@opt@provider]==], [==[\brx@opt@translation]==],%
+    \ifbrx@opt@tooltip true\else false\fi, [==[\brx@jsonpath]==],%
+    \ifbrx@opt@links true\else false\fi, \ifbrx@opt@hidelinks true\else false\fi)}%
+  }%
+  \brx@initlua
+}
+\brx@reinit
+
+% Runtime configuration: \brxsetup{provider=biblia, translation=LEB, ...}
+\newcommand{\brxsetup}[1]{%
+  \setkeys{brx}{#1}%
+  \brx@reinit
 }
 
 \makeatother

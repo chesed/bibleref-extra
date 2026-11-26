@@ -1,0 +1,85 @@
+% test-links.tex — harness: hyperlinks + PDF tooltips (bibleref-extra v1.1).
+%
+% hyperref is loaded FIRST with colour links, to prove that every citation
+% still renders as plain text (no colour, no border) even under
+% colourlinks=true -- the package's group-local \hypersetup{hidelinks} must
+% neutralise the styling.
+%
+% Build in a sandbox that shadows the installed tree:
+%   cd /tmp/opencode/brx_new   (has local copies of .sty/.lua/.json)
+%   lualatex -interaction=nonstopmode -halt-on-error test-links.tex
+%
+% Verification (qpdf, see AGENT_INSTRUCTIONS_NEXT.md §8/§9):
+%   * one /Subtype /Link annotation per list item, with the expected /URI
+%   * one /Subtype /Widget annotation per item, /TU = verse text (UTF-16BE)
+%   * semicolons, spaces and cf. outside the link rectangles
+%   * no `rg`/`RG` colour operators in the page content stream
+\documentclass{article}
+
+% --- hyperref with colours: citations must NOT pick these up -----------------
+\usepackage[
+  colorlinks=true,
+  linkcolor=red,
+  urlcolor=red,
+  citecolor=blue
+]{hyperref}
+
+\usepackage[splitmultiplerefinindex]{bibleref}
+\usepackage{bibleref-parse}
+\usepackage[ancient sources]{sblidx}
+\usepackage{bibleref-sbl}
+\usepackage{bibleref-extra}
+
+\begin{document}
+
+% === A. Logos (default provider, ESV) =======================================
+\section*{A. Logos (default, ESV)}
+\noindent A1. Single std:        \bref{Gen 1:1}\par
+\noindent A2. Multi std:         \bref{Gen 1:1; Num 17:12}\par
+\noindent A3. Single Qumran:     \bref{1QS 23:1}\par
+\noindent A4. Bare Qumran:       \bref{4Q521}\par
+\noindent A5. Mixed list:        \bref{Gen 1:1; 1QS 23:1; Num 17:12}\par
+\noindent A6. Item with cf:      \bref{cf.\ 1QS 10:2}\par
+\noindent A7a. Star:             \bref*{Gen 1:1}\par
+\noindent A7b. Opt:              \bref[1]{Gen 1:1}\par
+\noindent A8. Range + Jn code:   \bref{John 3:16-17}\par
+\noindent A9. Dotted book:       \bref{Gen. 1:1}\par
+\noindent A10. Extra book:       \bref{1Clem 1:1}\par
+
+% === B. Biblia (LEB) ========================================================
+\section*{B. Biblia (LEB)}
+\brxsetup{provider=biblia, translation=LEB}
+\noindent B1. \bref{Gen 1:1}\par
+\noindent B2. \bref{John 3:16}\par
+\noindent B3. \bref{1Pet 2:9}\par
+\noindent B4. Qumran stays on Logos search: \bref{1QS 10:2}\par
+
+% === C. BibleGateway (NIV) ==================================================
+\section*{C. BibleGateway (NIV)}
+\brxsetup{provider=biblegateway, translation=NIV}
+\noindent C1. \bref{Gen 1:1}\par
+\noindent C2. \bref{1 Corinthians 13:4-7}\par
+\noindent C3. \bref{John 3:16}\par
+
+% === D. Back to Logos (ESV) =================================================
+\section*{D. Back to Logos (ESV)}
+\brxsetup{provider=logos, translation=ESV}
+\noindent D1. \bref{Gen 1:1}\par
+\noindent D2. \bref{John 3:16}\par
+
+% === E. Option branches =====================================================
+\section*{E. Option branches}
+\subsection*{E1. links=false (no annotation at all)}
+\brxsetup{links=false}
+\noindent E1. \bref{Gen 1:1} \qref{1QS 23:1}\par
+\subsection*{E2. links=true, tooltip=false (link only)}
+\brxsetup{links=true, tooltip=false}
+\noindent E2. \bref{Gen 1:1} \qref{1QS 23:1}\par
+\subsection*{E3. links=true, tooltip=true, hidelinks=false (coloured link)}
+\brxsetup{links=true, tooltip=true, hidelinks=false}
+\noindent E3. \bref{Gen 1:1} \qref{1QS 23:1}\par
+\subsection*{E4. restore defaults}
+\brxsetup{links=true, tooltip=true, hidelinks=true}
+\noindent E4. \bref{Gen 1:1}\par
+
+\end{document}
