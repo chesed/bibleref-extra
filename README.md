@@ -19,7 +19,8 @@ Dead Sea Scrolls). Tooltip verse text comes from an **offline** JSON cache —
 It is a small, self-contained extension package. It depends only on stock TeX
 Live packages (`bibleref`, `bibleref-parse`, `bibleref-sbl`, `xstring`,
 `kvoptions`, `etoolbox`, `hyperref`, `pdfcomment`) plus its own offline Lua
-engine (`bibleref-extra.lua`) and verse cache (`bibleref-verses.json`).
+engine (`bibleref-extra.lua`) and offline verse sources (`bible.json`, with
+`bibleref-verses.json` as compatibility fallback).
 
 ---
 
@@ -31,7 +32,7 @@ engine (`bibleref-extra.lua`) and verse cache (`bibleref-verses.json`).
 | Cite an **anonymous Qumran shelf mark** (`4Q413`, `4Q521`, `11Q5`, …) with no per-document setup | Detected by rule (digit + capital `Q`) and **auto-registered on the fly**; cited via `\qref`; indexed under **Qumran**. |
 | **Index** all of the above under stable, auto-numbered headings | Each book is filed under a category (`qumran`, `stl`, `cf`) with an auto-assigned entry number. |
 | **Click any citation** to open it in an online Bible app | Each `\bref`/`\qref` item is wrapped in `\href{<provider URL>}{…}`, styled as plain text. |
-| **Hover any citation** to read the verse | Each item carries a `\pdftooltip{…}{<verse text>}`; text from the offline cache, with a helpful fallback. |
+| **Hover any citation** to read the verse | Each item carries a `\pdftooltip{…}{<verse text>}`; the actual ESV text from `bible.json`, with a navigation-label fallback. |
 
 **The author never registers anything and never touches the network.** `\bref` is
 the single entry point; Qumran marks just work; links and tooltips are automatic.
@@ -224,15 +225,31 @@ tooltip says so.
 `\pdftooltip{\href{…}{…}}{…}` — `\href` is **always** nested inside
 `\pdftooltip`. The tooltip is a clean single line:
 
-- **Cached** → the verse text from `bibleref-verses.json`.
-- **Not cached** → a navigation label, e.g.
+- **Verse text** → the actual biblical text looked up from the verse source
+  (§6), joined verse-by-verse for ranges, e.g. `1 Pet 1:10-12` shows all
+  three verses.
+- **Length cap** → tooltips longer than 1100 characters are truncated with a
+  trailing ` …` (U+2026) so PDF viewers don't choke on huge strings.
+- **Not found** → a navigation label, e.g.
   `[Genesis 1:1 (ESV) — Click to open in Logos]` (standard) or
   `[1QS 10:2 — Click to open in Logos]` (Qumran). The `—` is a real em dash
   (U+2014). Hovering is always useful and never fails.
 
-The cache key lookup is forgiving: `Gen. 1:1` / `gen 1:1` / `Genesis 1:1` all
-match a key `Gen 1:1`; `1 Clem. 1:1` matches `1Clem 1:1`; and a chapter-only
-reference falls back to the book-only key.
+The verse lookup is forgiving:
+
+- **Book-name aliases** — common non-SBL spellings used in real citations
+  (`Exo`, `Dtr`, `Eze`, `Eccl`, `2 Chron`, `Ob`, `Lk`, `Mk`, `Psa`, `Tit`,
+  …) resolve to the canonical book for the lookup; the link URL keeps the
+  token as written (byte-identical to the pre-alias behaviour).
+- **Single-chapter books** (`Jude`, `Obadiah`, `Philemon`, `2 John`,
+  `3 John`) — a bare number or range is read as a verse of chapter 1:
+  `Jude 4` → Jude 1:4, `Jude 6-7` → Jude 1:6-7. Multi-chapter books keep
+  chapter semantics (`Exo 7-12` = chapters 7–12; `Esther 15` stays a missing
+  chapter and falls back). Bare `1` on a single-chapter book means the whole
+  chapter (e.g. `3 John 1` → the whole book), never verse 1:1.
+- **Keys** — `Gen. 1:1` / `gen 1:1` / `Genesis 1:1` all match a key
+  `Gen 1:1`; `1 Clem. 1:1` matches `1Clem 1:1`; chapter-only references
+  fall back to the book-only key.
 
 ### Independent links in lists
 
@@ -244,23 +261,28 @@ rectangles.
 
 ## 6. Offline-first design
 
-- **No network at compile time.** `bibleref-extra.lua` reads the verse cache
+- **No network at compile time.** `bibleref-extra.lua` reads the verse source
   once into memory; every lookup is local.
-- **Verse cache** `bibleref-verses.json` — a flat JSON object mapping a reference
-  key to its text, e.g.
-  ```json
-  {
-    "_meta": { "translation": "ESV", "updated": "2026-11-25" },
-    "Gen 1:1": "In the beginning, God created the heavens and the earth.",
-    "1QS 23:1": "Rule of the Community: column 23, line 1.",
-    "4Q521":  "4Q521: Messianic Apocalypse."
-  }
-  ```
-- **Path resolution (in Lua):** `kpsewhich bibleref-verses.json` (the kpathsea
-  CLI — same search as the `.sty`, current directory first, no network), then a
-  plain local file, then `nil` (the engine simply uses fallback tooltips). A
-  project's `bibleref-verses.json` therefore shadows the one shipped with the
-  package.
+- **Verse source, tried in order:**
+  1. **`bible.json`** (primary) — a flat JSON object of ~31,000 ESV verse
+     texts, key `"<Full Book> Ch:Vs"`, e.g.
+     ```json
+     {
+       "Genesis 1:1": "In the beginning, God created the heavens and the earth.",
+       "1 John 5:1":  "Everyone who believes that Jesus is the Messiah has been born of God.",
+       "_meta": { "translation": "ESV", "updated": "2026-11-26" }
+     }
+     ```
+     Covers all 52 canonical books; apocrypha and Qumran shelf marks are not
+     included (they fall back to the navigation label).
+  2. **`bibleref-verses.json`** (fallback) — the same flat format; any keys
+     missing from `bible.json` are filled from here, and it remains the place
+     to add Qumran / apocryphal texts by hand.
+- **Path resolution (in Lua):** for each file in turn — `kpsewhich` (the
+  kpathsea CLI — same search as the `.sty`, current directory first, no
+  network), then a plain local file. A project's `bible.json` therefore
+  shadows the one shipped with the package; if neither file is found the
+  engine still works, with fallback tooltips only.
 - **Planned helper (not yet written):** `scripts/fetch_verses.py` — an authoring-time
   utility to pre-populate the cache from a `.tex` file for a chosen translation.
   It would run at authoring time only, **never** during the build (see §9).
@@ -408,9 +430,32 @@ never needs the network.
 
 ---
 
-## 11. Status (2026-11-25)
+## 11. Status (2026-11-27)
 
-- **Completed & verified (this round):**
+- **Completed & verified (this round — tooltips show real verse text):**
+  1. **Verse source** — `bible.json` (31,085 ESV verse texts, all 52 canonical
+     books) is now the primary lookup source; `bibleref-verses.json` remains as
+     a compatibility fallback (§6).
+  2. **Lua 5.5.1 float-concat bug fixed** — `parse_refpart` atom fields are
+     `tonumber`-ed and verse keys are built with `("%d"):format`, so verse N no
+     longer stringifies as `N.0` and looks up the right text.
+  3. **Book-name aliases** — `Exo`, `Dtr`, `Eze`, `Eccl`, `2 Chron`, `Ob`,
+     `Lk`, `Mk`, `Psa`, `Tit` resolve to the canonical book for verse lookup;
+     `abbr_by_full` is first-wins and list-ordered (deterministic).
+  4. **Single-chapter books** — bare numbers on `Jude`/`Obadiah`/`Philemon`/
+     `2 John`/`3 John` are read as chapter-1 verses (`Jude 4` → 1:4);
+     multi-chapter books keep chapter semantics (`Exo 7-12` = ch. 7–12).
+  5. **`book_peter` verified** — 799 tooltips, 771 verse text, 28 fallbacks
+     (27 unique: 2 Qumran, 15 apocryphal, 9 out-of-range, 1 malformed — all
+     legitimate); the previous 54-unique fallback set shrank by exactly the
+     27 alias/single-chapter citations, with zero new fallbacks.
+  6. **Regression gates green** — engine harness 70/70; sandbox
+     `test-links` (28 links / 26 widgets), `test-split` (idx identical modulo
+     `|hyperxindexformat{\textrm}`), `test-carryover` clean,
+     `test-barefail` still errors as designed; `book_peter` 0 parse errors,
+     2474 links / 799 widgets.
+
+- **Completed & verified (2026-11-25/26):**
   1. **Hyperlinks** — every `\bref`/`\qref` item is a clickable `\href`, styled
      as plain text (verified: zero colour/border/box ops with
      `colorlinks=true` loaded first).
@@ -440,6 +485,42 @@ never needs the network.
 
 ## 12. Changelog
 
+- **2026-11-27** — Tooltips show the actual verse text:
+  - `bible.json` (31,085 ESV verse texts, all 52 canonical books, 4.6 MB) is
+    now the primary verse source; `resolve_json_path` tries it first, then
+    `bibleref-verses.json`. Both are read once into an in-memory cache; still
+    100% offline.
+  - **Lua 5.5.1 fix:** Lua 5.5 stringifies a float `1.0` as `"1.0"` in
+    concatenation, so verse N was looked up as N0 (e.g. Gen 1:1 → key
+    `genesis1.0:1`). All `parse_refpart` atom fields are now `tonumber`-ed and
+    the `verse_text` key is built with `("%d"):format`.
+  - **Book-name aliases:** non-SBL spellings found in real citations —
+    `Exo`, `Dtr`, `Eze`, `Eccl`, `2 Chron`, `Ob`, `Lk`, `Mk`, `Psa`, `Tit` —
+    resolve to the canonical book for verse lookup. `abbr_by_full` is built in
+    list order, first-wins, so `Exodus` → canonical `Exod` deterministically
+    (no `pairs()`-order dependence); the link URL keeps the token as written
+    (byte-identical to pre-alias behaviour).
+  - **Single-chapter books:** `brx.single_ch` is derived from `bible.json`
+    (books whose maximum chapter number is 1: `Jude`, `Obadiah`, `Philemon`,
+    `2 John`, `3 John`). A bare number/range on such a book is read as
+    chapter-1 verses: `Jude 4` → 1:4, `Jude 6-7` → 1:6-7, `Ob 15` → Obadiah
+    1:15. Bare `1` stays "whole chapter" everywhere (`3 John 1` → whole book).
+    Multi-chapter books keep chapter semantics: `Exo 7-12` = chapters 7–12,
+    `Esther 15` stays a missing chapter (fallback, not 1:15).
+  - Caps: tooltips truncate at 1100 chars + ` …` (U+2026); chapter spans cap
+    at 60 chapters × 300 verses.
+  - Verified: engine harness 70/70; `book_peter` 799 tooltips → 771 verse
+    text, fallbacks 54 → 27 unique (all 27 removed were alias/single-chapter
+    citations; the remainder are legitimate: Qumran, apocrypha not in
+    `bible.json`, out-of-range refs, one malformed `James 1:22-2`). Sandbox
+    gates green: test-links 28/26, test-split idx identical modulo
+    `|hyperxindexformat{\textrm}`, test-carryover clean, test-barefail errors
+    as designed.
+  - **Known follow-up (not fixed):** the URL builder still can't parse `--`
+    ranges, comma lists or cross-chapter spans (malformed book URLs);
+    ref.ly handles same-book lists, not multi-book. Also `Jude 4`'s tooltip is
+    now the verse text while its link stays `ref.ly/Jude4` (links untouched by
+    design this round).
 - **2026-11-26** — Book carry-over across `;`-items:
   - A bare chapter/verse item (`3:1-6`) now inherits the book or Qumran shelf
     of the nearest preceding item, before routing, link/tooltip computation and

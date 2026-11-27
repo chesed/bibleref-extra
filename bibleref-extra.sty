@@ -19,9 +19,10 @@
 %%   * Qumran shelf marks   https://app.logos.com/search?q=<Shelf>+<Ref>
 %%                         (Biblia / BibleGateway do not host DSS shelf marks)
 %%
-%% Tooltip verse text comes from the offline cache bibleref-verses.json
-%% (shipped next to this file, or in the project directory -- the first one
-%% found by kpathsea wins). NO network access at compile time, ever.
+%% Tooltip verse text comes from the offline cache bible.json (one key per
+%% verse, "<Book> Ch:Vs"; bibleref-verses.json is a compatibility fallback),
+%% shipped next to this file or in the project directory -- the first one
+%% found by kpathsea wins. NO network access at compile time, ever.
 %%
 %% Options (defaults): provider=logos, translation=ESV, tooltip=true,
 %% links=true, hidelinks=true.  Runtime switching: \brxsetup{provider=...}.

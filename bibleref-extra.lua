@@ -5,7 +5,8 @@
 -- Responsibilities (data only -- all *rendering* stays in TeX):
 --   * parse a raw reference string (standard book or Qumran shelf mark)
 --   * build a provider URL (logos | biblia | biblegateway)
---   * look up verse text in the offline cache (bibleref-verses.json)
+--   * look up verse text in the offline cache (bible.json, one key per
+--     verse, "<Book> Ch:Vs")
 --   * emit  \def\brx@url{...}  and  \def\brx@tip{...}  for the TeX layer
 --
 -- Hard constraints honoured here:
@@ -112,18 +113,38 @@ local EXTRA = {
   { "Jub", "Jubilees" },
 }
 
-local abbr_of = {}     -- normalised abbr  -> SBL abbreviation (canonical case)
-local full_of = {}     -- normalised abbr  -> full book name
-for _, list in ipairs({ BOOKS, EXTRA }) do
+-- Non-SBL spellings that occur in real citations (Greek forms, shortened
+-- US forms).  The abbreviation is kept exactly as written so provider URLs
+-- are unchanged (they passed through this token before); only the full-name
+-- resolution -- and therefore the verse lookup -- improves.
+local ALIASES = {
+  { "Exo", "Exodus" },
+  { "Dtr", "Deuteronomy" },
+  { "Eze", "Ezekiel" },
+  { "Eccl", "Ecclesiastes" },
+  { "2 Chron", "2 Chronicles" },
+  { "Ob", "Obadiah" },
+  { "Lk", "Luke" },
+  { "Mk", "Mark" },
+  { "Psa", "Psalms" },
+  { "Tit", "Titus" },
+}
+
+local abbr_of = {}      -- normalised abbr  -> SBL abbreviation (canonical case)
+local full_of = {}      -- normalised abbr  -> full book name
+local abbr_by_full = {} -- normalised full name -> canonical (FIRST) abbreviation
+-- Built in list order, first-wins: with aliases one full name may have
+-- several abbreviations; the first table entry (the SBL canonical form)
+-- must win, and the result must NOT depend on pairs() order (determinism
+-- contract -- pairs over abbr_of would pick a random winner).
+for _, list in ipairs({ BOOKS, EXTRA, ALIASES }) do
   for _, b in ipairs(list) do
     local k = b[1]:lower():gsub("[%.%s]", "")
     abbr_of[k] = b[1]
     full_of[k] = b[2]
+    local fk = b[2]:lower():gsub("[%.%s]", "")
+    if abbr_by_full[fk] == nil then abbr_by_full[fk] = b[1] end
   end
-end
-local abbr_by_full = {}  -- normalised full name -> SBL abbreviation
-for k, a in pairs(abbr_of) do
-  abbr_by_full[full_of[k]:lower():gsub("[%.%s]", "")] = a
 end
 
 -- Logos-specific book codes where they differ from the SBL abbreviation.
@@ -139,7 +160,7 @@ local LOGOS_OVERRIDES = {
 
 local function trim(s)
   s = s:gsub("^%s+", "")
-  return s:gsub("%s+$", "")
+  return (s:gsub("%s+$", ""))
 end
 
 -- Cache-key normaliser: keep only word characters and colons.
@@ -381,6 +402,125 @@ local function provider_label()
   return p
 end
 
+-- Hard cap on hover text: a 40+ verse span would otherwise produce a
+-- several-kilobyte tooltip; past the cap the text is cut and an ellipsis
+-- appended.
+local TIP_CAP = 1100
+-- Safety caps for whole-chapter / chapter-span resolution (longest chapter
+-- in the canon is 176 verses, Ps 119).
+local MAX_VERSES_PER_CH = 300
+local MAX_CHAPTER_SPAN  = 60
+
+-- TeX ``--'' and the Unicode en / em dashes all mean "range": normalise to a
+-- single hyphen so "1:10--12", "1:10–12" and "1:10—12" parse identically.
+local function norm_dashes(s)
+  s = s:gsub("%-%-", "-")
+  s = s:gsub("\195\160", "-")      -- en dash U+2013
+  s = s:gsub("\226\128\148", "-")  -- em dash U+2014
+  return s
+end
+
+-- Split "<book> <refpart>" at the first space that is followed by a digit:
+-- the book is the shortest leading run of tokens such that the remainder
+-- starts with a digit.  Handles multi-word books ("1 Peter 2:10-3:10" ->
+-- book "1 Peter", refpart "2:10-3:10") and book-only references
+-- ("Jude" -> book "Jude", refpart "").
+local function split_book_ref(s)
+  local book, refpart = s:match("^(.-)%s+(%d.*)$")
+  if book then
+    return trim(book), trim(refpart)
+  end
+  return s, ""
+end
+
+-- Parse a refpart (dashes normalised, commas separate list items) into
+-- atoms.  Each atom is a table the caller resolves against the cache:
+--   { kind="v",  ch=n, v1=x, v2=y }      verses x..y of chapter n
+--   { kind="cx", ch1=a, v1=x, ch2=b, v2=y }  cross-chapter span a:x .. b:y
+--   { kind="ch", ch1=x, ch2=y }           whole chapters x..y
+-- A bare number inherits the chapter of the previous chapter-bearing atom
+-- when one exists ("1:18,21" -> v 1:18, v 1:21); otherwise it is a whole
+-- chapter ("2, 3:16" -> ch 2, v 3:16; "14-17" -> chapters 14..17).
+local function parse_refpart(refpart)
+  local atoms = {}
+  local prev_ch = nil
+  for rawatom in refpart:gmatch("[^,]+") do
+    local atom = trim(rawatom)
+    if atom ~= "" then
+      local a, b, c, d
+      a, b, c, d = atom:match("^(%d+):(%d+)-(%d+):(%d+)$")
+      if a then
+        a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+        if a == c then
+          table.insert(atoms, { kind = "v", ch = a, v1 = b, v2 = d })
+        else
+          table.insert(atoms, { kind = "cx", ch1 = a, v1 = b, ch2 = c, v2 = d })
+        end
+        prev_ch = c
+      else
+        a, b, c = atom:match("^(%d+):(%d+)-(%d+)$")
+        if a then
+          a, b, c = tonumber(a), tonumber(b), tonumber(c)
+          table.insert(atoms, { kind = "v", ch = a, v1 = b, v2 = c })
+          prev_ch = a
+        else
+          a, b = atom:match("^(%d+):(%d+)$")
+          if a then
+            a, b = tonumber(a), tonumber(b)
+            table.insert(atoms, { kind = "v", ch = a, v1 = b, v2 = b })
+            prev_ch = a
+          else
+            a, b = atom:match("^(%d+)-(%d+)$")
+            if a then
+              a, b = tonumber(a), tonumber(b)
+              table.insert(atoms, { kind = "ch", ch1 = a, ch2 = b })
+              prev_ch = nil
+            else
+              a = tonumber(atom:match("^(%d+)$"))
+              if a then
+                if prev_ch then
+                  table.insert(atoms, { kind = "v", ch = prev_ch, v1 = a, v2 = a })
+                else
+                  table.insert(atoms, { kind = "ch", ch1 = a, ch2 = a })
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return atoms
+end
+
+-- Look up one verse ("Book Ch:V") in the cache, trying the book token as
+-- written, then its SBL abbreviation, then its full name -- so a key
+-- "1 Peter 1:10" is found from the input "1 Pet. 1:10" and a key "Gen 1:1"
+-- from the input "Genesis 1:1".  Returns the verse text, or nil.
+local function verse_text(book, ch, v)
+  local seen, cands = {}, {}
+  local function addc(tok)
+    if not tok then return end
+    local k = book_key(tok)
+    if not seen[k] then
+      seen[k] = true
+      table.insert(cands, tok)
+    end
+  end
+  addc(book)
+  addc(book_abbr(book))
+  addc(book_full(book))
+  -- Explicit integer formatting: under Lua >= 5.3 a float verse number
+  -- (e.g. 1.0) concatenates as "1.0", and norm_key would strip the dot,
+  -- corrupting verse 1 into verse 10.
+  local refkey = (" %d:%d"):format(tonumber(ch), tonumber(v))
+  for _, tok in ipairs(cands) do
+    local t = brx.cache[norm_key(tok .. refkey)]
+    if t and t ~= "" then return t end
+  end
+  return nil
+end
+
 function brx.get_tooltip(raw, is_qumran)
   local ref = parse_ref(raw)
   if ref.kind == "qumran" then
@@ -397,37 +537,107 @@ function brx.get_tooltip(raw, is_qumran)
     return string.format("[%s \226\128\148 Click to open in Logos]", fullkey)
   end
 
-  -- Try the book token as written, then its SBL abbreviation, then its full
-  -- name -- so a JSON key "1 Clem. 1:1" is found from the input "1Clem 1:1"
-  -- and a key "Gen 1:1" from the input "Genesis 1:1".
-  local seen, cands = {}, {}
-  local function addc(tok)
-    if not tok then return end
-    local k = book_key(tok)
-    if not seen[k] then
-      seen[k] = true
-      table.insert(cands, tok)
-    end
-  end
-  addc(ref.book)
-  addc(book_abbr(ref.book))
-  addc(book_full(ref.book))
+  local book, refpart = split_book_ref(norm_dashes(trim(raw)))
 
-  for _, tok in ipairs(cands) do
-    if ref.ch ~= "" then
-      local t = brx.cache[norm_key(tok .. " " .. ref.ch .. ":" .. ref.verse)]
-      if t and t ~= "" then return sanitize_tip(t) end
-      t = brx.cache[norm_key(tok .. " " .. ref.ch)]
-      if t and t ~= "" then return sanitize_tip(t) end
-    else
+  if refpart ~= "" then
+    local atoms = parse_refpart(refpart)
+    local parts, total, truncated = {}, 0, false
+    local function add(t)
+      if not truncated then
+        if total + #t + 1 > TIP_CAP then
+          truncated = true
+        else
+          total = total + #t + 1
+          table.insert(parts, t)
+        end
+      end
+    end
+    for _, atom in ipairs(atoms) do
+      if truncated then break end
+      if atom.kind == "v" then
+        for v = atom.v1, atom.v2 do
+          local t = verse_text(book, atom.ch, v)
+          if t then add(t) end
+          if truncated then break end
+        end
+      elseif atom.kind == "cx" then
+        -- a:x runs to the end of chapter a, then b:1 runs to b:y.
+        for v = atom.v1, MAX_VERSES_PER_CH do
+          local t = verse_text(book, atom.ch1, v)
+          if not t then break end
+          add(t)
+          if truncated then break end
+        end
+        if not truncated then
+          for v = 1, atom.v2 do
+            local t = verse_text(book, atom.ch2, v)
+            if t then add(t) end
+            if truncated then break end
+          end
+        end
+      else -- whole-chapter span; for a single-chapter book a bare number or
+        -- range is a verse (range) of chapter 1: "Jude 4" -> 1:4, "Ob 15"
+        -- -> Obadiah 1:15.  Multi-chapter books keep chapter semantics, so
+        -- "Esther 15" (apocryphal ch) still falls back instead of returning
+        -- 1:15, and "Exo 7-12" still means chapters 7-12.  Bare "1" is
+        -- chapter 1 (the whole book) everywhere: "3 John 1" -> whole book,
+        -- never verse 1:1.
+        if brx.single_ch[norm_key(book_full(book))]
+           and not (atom.ch1 == 1 and atom.ch2 == 1) then
+          local v2 = math.min(atom.ch2, MAX_VERSES_PER_CH)
+          for v = atom.ch1, v2 do
+            local t = verse_text(book, 1, v)
+            if not t then break end
+            add(t)
+            if truncated then break end
+          end
+        else
+          local span = atom.ch2 - atom.ch1
+          if span < 0 then span = 0 end
+          if span > MAX_CHAPTER_SPAN then span = MAX_CHAPTER_SPAN end
+          for ch = atom.ch1, atom.ch1 + span do
+            local v = 1
+            while v <= MAX_VERSES_PER_CH do
+              local t = verse_text(book, ch, v)
+              if not t then break end
+              add(t)
+              if truncated then break end
+              v = v + 1
+            end
+            if truncated then break end
+          end
+        end
+      end
+    end
+    if #parts > 0 then
+      local tip = table.concat(parts, " ")
+      if truncated then tip = tip .. " \226\160\159" end
+      return sanitize_tip(tip)
+    end
+  else
+    -- Book-only reference: try a book-level cache key (older cache formats
+    -- kept whole-book entries), otherwise fall through to the fallback.
+    local seen, cands = {}, {}
+    local function addc(tok)
+      if not tok then return end
+      local k = book_key(tok)
+      if not seen[k] then
+        seen[k] = true
+        table.insert(cands, tok)
+      end
+    end
+    addc(book)
+    addc(book_abbr(book))
+    addc(book_full(book))
+    for _, tok in ipairs(cands) do
       local t = brx.cache[norm_key(tok)]
       if t and t ~= "" then return sanitize_tip(t) end
     end
   end
 
   -- Fallback navigation label (always useful, never fails).
-  local label = book_full(ref.book)
-  if ref.ch ~= "" then label = label .. " " .. ref.ch .. ":" .. ref.verse end
+  local label = book_full(book)
+  if refpart ~= "" then label = label .. " " .. refpart end
   return string.format("[%s (%s) \226\128\148 Click to open in %s]",
                        label, brx.translation, provider_label())
 end
@@ -477,18 +687,25 @@ end
 --    no network;
 -- 2) a plain local file (covers sandboxes where io.popen is unavailable);
 -- 3) nil -- the engine then always uses its fallback tooltips.
+-- bible.json is the primary source (one key per verse, "<Book> Ch:Vs");
+-- bibleref-verses.json is kept as a compatibility fallback.
 local function resolve_json_path()
+  local names = { "bible.json", "bibleref-verses.json" }
   if io.popen then
-    local p = io.popen("kpsewhich bibleref-verses.json 2>/dev/null")
-    if p then
-      local r = p:read("*l")
-      p:close()
-      if r and r ~= "" then return r end
-      -- not found: kpsewhich exits non-zero and prints nothing to stdout
+    for _, name in ipairs(names) do
+      local p = io.popen("kpsewhich " .. name .. " 2>/dev/null")
+      if p then
+        local r = p:read("*l")
+        p:close()
+        if r and r ~= "" then return r end
+        -- not found: kpsewhich exits non-zero and prints nothing to stdout
+      end
     end
   end
-  local f = io.open("bibleref-verses.json", "r")
-  if f then f:close() return "bibleref-verses.json" end
+  for _, name in ipairs(names) do
+    local f = io.open(name, "r")
+    if f then f:close() return name end
+  end
   return nil
 end
 
@@ -502,6 +719,7 @@ function brx.init(provider, translation, tooltip_enabled, json_path, links, hide
   brx.links       = links ~= false
   brx.hidelinks   = hidelinks ~= false
   brx.cache       = {}
+  brx.single_ch   = {}   -- normalised book -> true iff the book has 1 chapter
   brx.curbook     = nil  -- carry-over state: reset per \bref, kept fresh on re-init
   if json_path == nil or json_path == "" then
     json_path = resolve_json_path()
@@ -521,6 +739,22 @@ function brx.init(provider, translation, tooltip_enabled, json_path, links, hide
            and (k:match(":") or k:match("^%d")) then
           brx.cache[norm_key(k)] = v
         end
+      end
+      -- Single-chapter books (max chapter number == 1 in the source), so a
+      -- bare number can be read as a chapter-1 verse ("Jude 4" -> 1:4).
+      -- Only books that truly have one chapter qualify; multi-chapter books
+      -- keep bare numbers as chapters ("Esther 15" stays a (missing) ch 15).
+      local maxch = {}
+      for k in pairs(obj) do
+        local book, ch = k:match("^(.+)%s+(%d+):(%d+)$")
+        if book and ch then
+          local bk = norm_key(book)
+          local n = tonumber(ch)
+          if maxch[bk] == nil or n > maxch[bk] then maxch[bk] = n end
+        end
+      end
+      for bk, n in pairs(maxch) do
+        if n == 1 then brx.single_ch[bk] = true end
       end
     end
   end
