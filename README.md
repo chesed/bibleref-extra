@@ -88,6 +88,25 @@ It preserves the stock `\bref` dispatch (`s` → `\pibiblechvs`, `o` →
 book's `\BRchsep` between items. **Every item is individually wrapped as its own
 link + tooltip** (see §5).
 
+**Book carry-over.** A bare item (chapters/verses only, no book name) inherits
+the book — or Qumran shelf — of the nearest preceding item that has one, in the
+style of `bibleref-parse`'s own `\brp@bookname` handling:
+
+```latex
+\bref{Heb. 1:1; 3:1-6}          % 3:1-6 inherits Heb.  ->  Heb. 3:1-6
+\bref{1 Cor. 10:1-6; Heb. 1:1; 3:1-6}   % per-item links preserved
+\bref{2 Peter 2, 3:16; 1:18, 21}  % comma-list items too
+\bref{1QS 1:1; 2:5}             % bare item inherits the Qumran shelf -> 1QS 2:5
+```
+
+Carry-over is applied **before** Qumran routing, URL/tooltip computation and
+rendering, so an inherited bare item links, tooltips and indexes exactly as if
+it had been written in full form (the book name is typeset, e.g.
+`3:1-6` → `Heb. 3:1-6`). Each `;`-item is still its own link + tooltip. A bare
+item with **no** preceding book is unchanged and still fails to parse — it is
+genuinely malformed. Inheritance state is per-`\bref` (reset on each call and
+on `\brxsetup`); the author's source text is never modified.
+
 ```latex
 \bref{Gen. 1:1}                 % standard
 \bref{1QS 23:1}                 % Qumran -> \qref
@@ -421,6 +440,21 @@ never needs the network.
 
 ## 12. Changelog
 
+- **2026-11-26** — Book carry-over across `;`-items:
+  - A bare chapter/verse item (`3:1-6`) now inherits the book or Qumran shelf
+    of the nearest preceding item, before routing, link/tooltip computation and
+    rendering — so `Heb. 1:1; 3:1-6` links both items and typesets `Heb. 3:1-6`.
+    Fixes ~100 `unknown bookname` parse failures in `book_peter` (e.g.
+    `1 Cor. 10:1-6; Heb. 1:1; 3:1-6; 1 Peter 1:10-12`).
+  - New: `book_of` / `brx.inherit` / `brx.begin_bref` in `bibleref-extra.lua`
+    (per-`\bref` book state, reset on re-init); `\brx@inherit` macro in
+    `bibleref-extra.sty` (pre-sets `\brx@normitem` to the item as pass-through,
+    mirrors the `\brx@compute` reset-then-call idiom); no-op bootstrap stubs.
+  - Per-item links + tooltips preserved (18/18 in `test-carryover` sandbox);
+    genuinely malformed bare-first items still fail to parse; v1.1 regression
+    gates green (test-links 28 links / 26 widgets, test-split idx identical
+    modulo `|hyperxindexformat{\textrm}`); `book_peter` compiles clean, 0
+    parse errors, 2478 links.
 - **2026-11-25** — Hyperlinks & hover tooltips (v1.1):
   - New `bibleref-extra.lua` offline engine: reference parsing, provider URL
     builder (logos / biblia / biblegateway), verse-cache manager, fallback

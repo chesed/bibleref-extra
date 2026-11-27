@@ -251,6 +251,71 @@ local function parse_ref(raw)
 end
 
 -- ===========================================================================
+-- Carry-over book inheritance (\bref lists)
+-- ===========================================================================
+-- A list may carry the book name across ';' items (standard citation style):
+--   \bref{Heb. 1:1; 3:1-6}  means  Heb. 1:1  and  Heb. 3:1-6.
+-- The TeX layer splits on ';' and normalises each item through brx.inherit
+-- BEFORE the Qumran test, the URL/tooltip computation, and the rendering,
+-- so a bare item inherits the book (or Qumran shelf mark) of the nearest
+-- preceding item and still keeps its own link + tooltip.
+--
+-- book_of(s): the leading run of whitespace-separated tokens up to the first
+-- "reference token".  A reference token starts with a digit AND (contains a
+-- ':' OR ends with ',' OR is all-digits and is the final token), so:
+--   "1 Cor. 10:1-6"      -> "1 Cor."
+--   "2 Peter 2, 3:16"    -> "2 Peter"
+--   "Heb. 1:1-2, 2:1-4"  -> "Heb."
+--   "1QS 1:1"            -> "1QS"
+--   "1En 60:1-8"         -> "1En"
+--   "Rev."               -> "Rev."
+--   "3:1-6"              -> ""   (bare: the first token is a reference)
+--   "2"                  -> ""   (bare: a whole-chapter reference)
+local function book_of(s)
+  local toks = {}
+  for t in s:gmatch("%S+") do toks[#toks + 1] = t end
+  local last = #toks
+  local book = {}
+  for i, t in ipairs(toks) do
+    if t:match("^%d")
+       and (t:match(":") ~= nil or t:match("[,]$") ~= nil
+            or (t:match("^%d+$") ~= nil and i == last)) then
+      break
+    end
+    book[#book + 1] = t
+  end
+  return table.concat(book, " ")
+end
+
+-- brx.inherit(raw): normalise one \bref list item into \brx@normitem (the
+-- same \def idiom as brx.compute_link).  A bare item inherits brx.curbook
+-- (the book of the nearest preceding item of the current list); an
+-- item that carries its own book records it and passes through unchanged.
+-- A bare item with no book to inherit is passed through as-is, so it still
+-- fails to parse exactly as before (genuinely malformed citation).
+function brx.inherit(raw)
+  local s = trim(raw)
+  local book = book_of(s)
+  local out
+  if book == "" then
+    if brx.curbook and brx.curbook ~= "" then
+      out = brx.curbook .. " " .. s
+    else
+      out = s
+    end
+  else
+    brx.curbook = book
+    out = s
+  end
+  tex.sprint("\\makeatletter\\def\\brx@normitem{" .. escape_tex(out) .. "}\\makeatother")
+end
+
+-- brx.begin_bref(): reset carry-over state at the start of each \bref.
+function brx.begin_bref()
+  brx.curbook = nil
+end
+
+-- ===========================================================================
 -- URL construction
 -- ===========================================================================
 -- Logos (default):      https://ref.ly/<Book><Ch>.<Vs>?translation=<Trans>
@@ -437,6 +502,7 @@ function brx.init(provider, translation, tooltip_enabled, json_path, links, hide
   brx.links       = links ~= false
   brx.hidelinks   = hidelinks ~= false
   brx.cache       = {}
+  brx.curbook     = nil  -- carry-over state: reset per \bref, kept fresh on re-init
   if json_path == nil or json_path == "" then
     json_path = resolve_json_path()
   end

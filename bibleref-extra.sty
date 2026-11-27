@@ -404,17 +404,37 @@
   \brx@apply{\brx@dispatch@std{#1}}%
 }
 
-% One list item: strip cf., route to \qref (Qumran) or \brx@wrapstd (standard),
-% with the BRchsep separator BETWEEN items -- each item is its own link.
+% \brx@inherit {item} : normalise one list item for book carry-over (Lua).
+% Standard citation style lets the book name carry over across ';' items
+% (Heb. 1:1; 3:1-6 means Heb. 1:1 and Heb. 3:1-6).  A bare item inherits the
+% nearest preceding item's book/shelf mark so it can be tested as Qumran,
+% computed (URL + tooltip) and rendered as a full reference -- while keeping
+% its own link and tooltip.
+% TeX pre-sets \brx@normitem to the item itself (pass-through = the previous
+% behaviour if the engine is unavailable or the chunk fails); Lua overwrites
+% it.  Same reset-then-call idiom as \brx@compute.
+\newcommand{\brx@inherit}[1]{%
+  \def\brx@inheritem{#1}%
+  \def\brx@normitem{#1}%
+  \protected\edef\brx@inheritlua{%
+    \noexpand\directlua{brx.inherit([==[\brx@inheritem]==])}%
+  }%
+  \brx@inheritlua
+}
+
+% One list item: strip cf., normalise (carry-over book), route to \qref
+% (Qumran) or \brx@wrapstd (standard), with the BRchsep separator BETWEEN
+% items -- each item is its own link.
 \newcommand{\brx@bref@item}[1]{%
   \brx@stripcf{#1}%
-  \brx@testqumran{\brx@cleanitem}%
+  \brx@inherit{\brx@cleanitem}%
+  \brx@testqumran{\brx@normitem}%
   \ifbrx@emitted \BRchsep \else \brx@emittedtrue \fi
   \brx@item@prefix
   \ifbrx@itemisqumran
-    \qref{\brx@cleanitem}%
+    \qref{\brx@normitem}%
   \else
-    \brx@wrapstd{\brx@cleanitem}%
+    \brx@wrapstd{\brx@normitem}%
   \fi
 }
 
@@ -429,16 +449,20 @@
     }%
   }%
   \brx@emittedfalse
+  \directlua{brx.begin_bref()}%
   \brx@forsemilist{\brx@bref@item}{#3}%
 }
 
 % --- Lua engine wiring ---------------------------------------------------------
 % Inline bootstrap: pure Lua -- no TeX escapes, no cs tokens (an inline
 % \directlua argument is token-converted by TeX, and stray backslashes would
-% break the whole chunk).  It defines the brx table plus a stub compute_link
+% break the whole chunk -- not even a comment may mention an undefined cs).
+% It defines the brx table plus stubs (compute_link, inherit, begin_bref)
 % so that a missing/broken bibleref-extra.lua degrades to plain text instead
-% of a fatal error.  The real engine (loaded from disk, normal Lua semantics)
-% overwrites every stub.
+% of a fatal error.  The inherit stub is a no-op on purpose: the TeX layer
+% pre-sets \brx@normitem to the item itself (pass-through), so a bare item
+% simply does not inherit a book.  The real engine (loaded from disk, normal
+% Lua semantics) overwrites every stub.
 \directlua{
   brx = {}
   brx.provider = "logos"
@@ -478,6 +502,8 @@
     tex.sprint(brx_bs .. "makeatletter" .. brx_bs .. "def" .. brx_bs
       .. "brx@tip{}" .. brx_bs .. "makeatother")
   end
+  function brx.inherit(raw) end
+  function brx.begin_bref() end
   function brx.make_url(raw, is_qumran) return "https://example.com" end
   function brx.get_tooltip(raw, is_qumran) return "Click to open reference" end
   function brx.wrap(raw, is_qumran, rendered) return rendered end
