@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+
+# LaTeX build artifacts
+*.aux
+*.log
+*.idx
+*.ind
+*.toc
+*.lof
+*.lot
+*.out
+*.bbl
+*.blg
+*.wrapped.tex
+
+# wrap_brefs.py decision log (local state, contains absolute paths)
+.bref-review.json
+
+# Editor state (neovim swap/backup, vim)
+.sw*
+.swap/
+*~
+
+# Compiled PDFs live with the books, not in the package tree
+*.pdf

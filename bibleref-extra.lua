@@ -128,6 +128,16 @@ local ALIASES = {
   { "Mk", "Mark" },
   { "Psa", "Psalms" },
   { "Tit", "Titus" },
+  { "Sgs", "Song of Songs" },
+  { "Song of Solomon", "Song of Songs" },
+}
+
+-- Alternate full names some verse sources use for a canonical book, keyed by
+-- the normalised canonical full name.  The cache may key a book under a
+-- different title than the engine's canonical full name (ESV titles Song of
+-- Songs "Song of Solomon"), so verse lookups must try the alias too.
+local FULL_ALIASES = {
+  songofsongs = "Song of Solomon",
 }
 
 local abbr_of = {}      -- normalised abbr  -> SBL abbreviation (canonical case)
@@ -510,6 +520,8 @@ local function verse_text(book, ch, v)
   addc(book)
   addc(book_abbr(book))
   addc(book_full(book))
+  local fa = FULL_ALIASES[book_key(book_full(book))]
+  if fa then addc(fa) end
   -- Explicit integer formatting: under Lua >= 5.3 a float verse number
   -- (e.g. 1.0) concatenates as "1.0", and norm_key would strip the dot,
   -- corrupting verse 1 into verse 10.
@@ -629,6 +641,8 @@ function brx.get_tooltip(raw, is_qumran)
     addc(book)
     addc(book_abbr(book))
     addc(book_full(book))
+    local fa = FULL_ALIASES[book_key(book_full(book))]
+    if fa then addc(fa) end
     for _, tok in ipairs(cands) do
       local t = brx.cache[norm_key(tok)]
       if t and t ~= "" then return sanitize_tip(t) end

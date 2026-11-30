@@ -19,8 +19,9 @@ Dead Sea Scrolls). Tooltip verse text comes from an **offline** JSON cache —
 It is a small, self-contained extension package. It depends only on stock TeX
 Live packages (`bibleref`, `bibleref-parse`, `bibleref-sbl`, `xstring`,
 `kvoptions`, `etoolbox`, `hyperref`, `pdfcomment`) plus its own offline Lua
-engine (`bibleref-extra.lua`) and offline verse sources (`bible.json`, with
-`bibleref-verses.json` as compatibility fallback).
+engine (`bibleref-extra.lua`) and offline verse cache (`bible.json`; an
+optional `bibleref-verses.json` fallback is recognised by the engine but not
+shipped).
 
 ---
 
@@ -247,9 +248,16 @@ The verse lookup is forgiving:
   chapter semantics (`Exo 7-12` = chapters 7–12; `Esther 15` stays a missing
   chapter and falls back). Bare `1` on a single-chapter book means the whole
   chapter (e.g. `3 John 1` → the whole book), never verse 1:1.
-- **Keys** — `Gen. 1:1` / `gen 1:1` / `Genesis 1:1` all match a key
-  `Gen 1:1`; `1 Clem. 1:1` matches `1Clem 1:1`; chapter-only references
-  fall back to the book-only key.
+- **Keys** — the cache keys are **full book names** (`"Genesis 1:1"`). Each
+  lookup tries the book **as written**, its SBL abbreviation, and its full
+  name, with case and punctuation normalised — so `Gen. 1:1`, `gen 1:1` and
+  `Genesis 1:1` all resolve to the key `Genesis 1:1`, and `1 Clem. 1:1` would
+  match a `1 Clement 1:1` key (the shipped `bible.json` is canonical-only, so
+  1 Clement falls back to the navigation label). A **book-only** reference
+  (`\bref{Gen}`) tries a book-level cache key (older cache formats kept
+  whole-book entries) and otherwise falls back; a **chapter-only** reference
+  (`\bref{Gen 1}`) reads the chapter's verses one by one, subject to the
+  1100-char tooltip cap.
 
 ### Independent links in lists
 
@@ -263,21 +271,28 @@ rectangles.
 
 - **No network at compile time.** `bibleref-extra.lua` reads the verse source
   once into memory; every lookup is local.
-- **Verse source, tried in order:**
-  1. **`bible.json`** (primary) — a flat JSON object of ~31,000 ESV verse
-     texts, key `"<Full Book> Ch:Vs"`, e.g.
+- **Verse source — the engine reads exactly ONE file (first found wins; the
+  two files are NOT merged):**
+  1. **`bible.json`** (primary; **the only verse source shipped**) — a flat
+     JSON object of 31,085 ESV verse texts, key `"<Full Book> Ch:Vs"`, e.g.
      ```json
      {
        "Genesis 1:1": "In the beginning, God created the heavens and the earth.",
-       "1 John 5:1":  "Everyone who believes that Jesus is the Messiah has been born of God.",
-       "_meta": { "translation": "ESV", "updated": "2026-11-26" }
+       "1 John 5:1":  "Everyone who believes that Jesus is the Messiah has been born of God."
      }
      ```
-     Covers all 52 canonical books; apocrypha and Qumran shelf marks are not
-     included (they fall back to the navigation label).
-  2. **`bibleref-verses.json`** (fallback) — the same flat format; any keys
-     missing from `bible.json` are filled from here, and it remains the place
-     to add Qumran / apocryphal texts by hand.
+     Covers all 66 canonical books — with **Song of Songs keyed as
+     `Song of Solomon`** (the ESV book title); the Lua engine aliases
+     `Song of Solomon` → `Song of Songs` in verse lookups, so `Song 2:10`,
+     `Sgs 2:10` and `Song of Songs 2:10` all resolve (verified 2026-11-29).
+     Apocrypha and Qumran shelf marks are not included (they fall back to
+     the navigation label). Underscore-prefixed
+     keys (e.g. a `_meta` object) are tolerated by the flat reader and
+     ignored by the engine; the shipped file has none.
+  2. **`bibleref-verses.json`** (fallback) — same flat format; read **only**
+     when `bible.json` is absent. **Not shipped in the repo** (it was never
+     committed) — create it locally (next to the document or in the texmf
+     tree) if you want to add Qumran / apocryphal texts by hand.
 - **Path resolution (in Lua):** for each file in turn — `kpsewhich` (the
   kpathsea CLI — same search as the `.sty`, current directory first, no
   network), then a plain local file. A project's `bible.json` therefore
@@ -348,6 +363,88 @@ byte-identical to a pre-links build except for the (unavoidable) `hyperref`
 
 Books are numbered automatically in the order added; you never hand-maintain
 `\biblerefmap` lines or book numbers.
+
+### Wrap existing citations (authoring time) — `scripts/wrap_brefs.py`
+
+The repo's only script (and, unlike `fetch_verses.py`, **it exists**): finds
+unwrapped Bible references in a `.tex` file and wraps them in `\bref{…}`,
+merging a run of references into a single `\bref`. Authoring-time only — it
+never runs during the build.
+
+```bash
+python3 scripts/wrap_brefs.py FILE.tex                 # writes FILE.wrapped.tex
+python3 scripts/wrap_brefs.py FILE.tex --inplace       # modify in place
+python3 scripts/wrap_brefs.py FILE.tex --dry-run -v    # report only, list each wrap
+python3 scripts/wrap_brefs.py DIR/                     # every .tex under DIR
+```
+
+Conservative by default: a string is wrapped only when anchored by a known
+book token; content already inside `\bref`/`\bref*`/`\qref`/`\label` is never
+touched; refs inside a TeX `%` comment or inside the braced argument of any
+`\command{…}` (except `\footnote{…}`) are left alone; a bare `ch:vv` with no
+book in scope is never wrapped on its own; a book preceded by a numeral
+(`4 Ezra`) is not treated as a canonical book.
+
+Optional flags — each *enables* one extra behaviour (all off by default):
+
+- `--wrap-in-comments` — also wrap refs inside `%` comments.
+- `--wrap-in-commands` — also wrap refs inside the braced argument of any
+  `\command{…}` (refs in `\footnote{…}` are wrappable with or without this
+  flag; `\bref`, `\bref*`, `\qref` and `\label` remain protected even with
+  this flag).
+- `--wrap-orphaned-references` — wrap bookless `ch:vv` refs as
+  `\bref*{<book> <ref>}`, inheriting the last book of the current/previous
+  paragraph(s); `--orphaned-paragraphs N` sets the lookback.
+- `--with-plausibility-check` — reject strings whose bare chapter numbers are
+  implausible for the governing book (e.g. `2 Peter … 4:13`); bibleref-parse
+  does the real verification, so this gate is opt-in.
+
+#### Orphaned refs: the confirmation flow
+
+`--wrap-orphaned-references` is **not** blind. Book-anchored refs stay fully
+automatic; bookless refs (`ch:vv` with an inherited book) are **proposed** and
+you decide, so a wrong inheritance never silently becomes a `\bref*` in your
+text. Each candidate gets a stable identity (its file + the unwrapped source
+line it sits on), checked against a decision log — **`.bref-review.json`**
+(`--review-file PATH` to move it) — that remembers:
+
+- `accept` → wrapped automatically on every later run, never re-asked
+- `reject` → left bare, never re-proposed
+- `correct` → wrapped with the book you typed
+- `pending` → still undecided (only ever written in non-interactive mode)
+
+On a **TTY**, new candidates are reviewed in **batches of five**: a table of
+the batch — `# | line | ref | proposed book | text` (the text column shows
+50 chars before the reference and 20 after) — then each item queried one at
+a time, reproducing its own row. Keys:
+
+| Key | Action |
+|---|---|
+| `a` (or bare Return — the default) | accept the proposed book |
+| `r` | reject — leave the ref bare |
+| `e` | type a different book, for this item only |
+| `A` | accept **all remaining items in the batch** at their proposed books |
+| `E` | type one book, applied to **all remaining items in the batch** |
+| `s` | skip the rest — stop asking, keep decisions made so far |
+| `q` | quit — as `s`, exit status **130** (Ctrl-C does the same) |
+
+Decisions are **applied on the run they are made** — there is no separate
+apply step and no re-run is needed. The log is kept (full details: file,
+line, ref, proposed book, snippet, decision) for audit and undo; a re-run
+applies the remembered decisions and asks only about new candidates.
+`--reset-review` discards the log and starts a fresh review.
+
+Related flags:
+
+- `--interactive` / `--no-interactive` — force the prompt on / off (default:
+  prompt iff stdin is a TTY; without a TTY, new candidates are just recorded
+  as `pending` — CI-safe, no hanged builds).
+- `--auto-accept` — legacy blind behaviour: wrap every orphan, no prompts,
+  log untouched.
+- `--orphaned-paragraphs N` — how many paragraphs back to look for an
+  inheritable book (default 1).
+
+Tested: `python3 scripts/test_wrap_brefs.py` (30 tests, all green).
 
 ### Populate the verse cache (planned, authoring time)
 
@@ -430,12 +527,31 @@ never needs the network.
 
 ---
 
-## 11. Status (2026-11-27)
+## 11. Status (2026-11-29)
 
-- **Completed & verified (this round — tooltips show real verse text):**
-  1. **Verse source** — `bible.json` (31,085 ESV verse texts, all 52 canonical
-     books) is now the primary lookup source; `bibleref-verses.json` remains as
-     a compatibility fallback (§6).
+- **Documented (2026-11-29) — docs audited against code and data:**
+  - Fixed the "52 canonical books" figure — `bible.json` actually contains
+    **all 66** canonical books (31,085 keys; Song of Songs keyed as
+    `Song of Solomon`).
+  - Corrected §5/§6: the engine reads **one** JSON file (first found wins, no
+    merge); `bibleref-verses.json` is a supported fallback that is **not
+    shipped**; cache keys are full book names; chapter-only vs book-only
+    references behave as verified (see §5 "Keys").
+  - Documented `scripts/wrap_brefs.py` in §9 (previously undocumented).
+  - **Known issue found (2026-11-29) — now fixed:** Song of Songs tooltips
+    fell back to the navigation label — `bible.json` keys the book as
+    `Song of Solomon` while the lookup candidates for `Song` / `Sgs` /
+    `Song of Songs` never included that spelling. Fixed in
+    `bibleref-extra.lua`: `Sgs` added to the book table and a full-name
+    alias `Song of Solomon` → `Song of Songs` tried by verse lookups
+    (`FULL_ALIASES`). Verified against the live engine: `Song 2:10`,
+    `Sgs 2:10`, `Song of Songs 2:10` and `Song of Solomon 2:10` all return
+    verse text; `Gen 1:1` unaffected.
+- **Completed & verified (2026-11-27 — tooltips show real verse text):**
+  1. **Verse source** — `bible.json` (31,085 ESV verse texts, all 66 canonical
+     books, Song of Songs keyed as `Song of Solomon`) is now the primary
+     lookup source; `bibleref-verses.json` remains as a compatibility fallback
+     (§6).
   2. **Lua 5.5.1 float-concat bug fixed** — `parse_refpart` atom fields are
      `tonumber`-ed and verse keys are built with `("%d"):format`, so verse N no
      longer stringifies as `N.0` and looks up the right text.
@@ -454,6 +570,10 @@ never needs the network.
      `|hyperxindexformat{\textrm}`), `test-carryover` clean,
      `test-barefail` still errors as designed; `book_peter` 0 parse errors,
      2474 links / 799 widgets.
+     *(Note, 2026-11-29: the sandboxes named here lived in `/tmp` and are gone;
+     `test-links.tex` is the only regression harness committed to the repo,
+     and `book_peter` lives outside it, at
+     `/home/tommy/Nephos/Writing/book_peter`.)*
 
 - **Completed & verified (2026-11-25/26):**
   1. **Hyperlinks** — every `\bref`/`\qref` item is a clickable `\href`, styled
@@ -479,12 +599,71 @@ never needs the network.
 
 - **Pending / optional:**
   - `scripts/fetch_verses.py` — the authoring-time cache populator (§9). Not yet
-    written; the shipped `bibleref-verses.json` already covers the test suite.
+    written; `bible.json` (shipped) already covers the test suite's canonical
+    citations — `bibleref-verses.json` was never shipped.
 
 ---
 
 ## 12. Changelog
 
+- **2026-11-30** — `wrap_brefs.py` rewritten: **confirmation flow for
+  orphaned refs**. Book-anchored refs stay fully automatic; bookless
+  `ch:vv` refs are proposed (inherited book shown) and decided interactively
+  in batches of five — table `# | line | ref | proposed book | text`
+  (50 chars before / 20 after the ref), then per-item keys `a` (default on
+  bare Return) / `r` / `e` (edit book) / `A` (accept all in batch) / `E`
+  (edit book for all in batch) / `s` (skip rest) / `q` (quit, exit 130).
+  Decisions persist in `.bref-review.json` (stable per-candidate sha256
+  identity; accept / reject / correct / pending) and are applied on the run
+  they are made — no separate apply step. New flags: `--review-file`,
+  `--reset-review`, `--interactive`, `--no-interactive`, `--auto-accept`
+  (legacy blind wrap). Non-TTY/CI-safe: new candidates are recorded
+  `pending` instead of hanging on input. Test suite:
+  `scripts/test_wrap_brefs.py`, 30 tests, all green.
+- **2026-11-29** — Documentation audit: every claim re-checked against the code
+  and the shipped `bible.json` (see §11 "Documented"):
+  - "52 canonical books" corrected to **66** (§6, §11). Verified: `bible.json`
+    has 31,085 keys across all 66 canonical books — it has had 66 since the
+    commit that introduced it (eb77f18); the "52" figure was never accurate.
+    Song of Songs is keyed `Song of Solomon` (ESV book title).
+  - §6 corrected: the engine reads **exactly one** JSON file (first found
+    wins — `resolve_json_path` returns a single path; the two files are not
+    merged, contrary to the earlier "filled from here" wording).
+    `bibleref-verses.json` is a supported fallback but **was never shipped**
+    (not in git, not on disk); §6/§9/§11 no longer call it shipped.
+  - §5 "Keys" corrected to the actual mechanism: keys are full book names;
+    candidates = book as written / SBL abbreviation / full name; book-only
+    refs try a book-level key, chapter-only refs read the chapter's verses
+    (both behaviours verified against the live engine, incl. `Jude 4` → 1:4,
+    `Ob 15` → 1:15, `3 John 1` → whole book, `Esther 15` → fallback).
+  - §6 JSON example: `_meta` shown as optional (the shipped file has none;
+    the engine tolerates and ignores underscore-prefixed keys).
+  - §9: `scripts/wrap_brefs.py` documented for the first time (it is the
+    repo's only script; the planned `fetch_verses.py` remains marked planned).
+  - **`wrap_brefs.py` behaviour change (2026-11-29, on request):** the script
+    is now fully conservative out of the box — TeX comments and the braced
+    argument of every command (except `\footnote`) are protected by default.
+    Flags now *enable* functionality rather than disable protection:
+    `--no-comments` → `--wrap-in-comments`, `--protect-all-commands` →
+    `--wrap-in-commands`; `--wrap-orphaned-references` was already an enabling
+    flag and is unchanged. Verified: under defaults, refs in `%` comments, in
+    `\emph{…}` and in `\begin{epigraph}{…}` are left alone while
+    `\footnote{…}` refs are wrapped; the new flags then wrap all three, and
+    `\bref`/`\bref*`/`\qref`/`\label` stay protected under every combination.
+  - §11: noted that the `/tmp` regression sandboxes (`test-split`,
+    `test-carryover`, `test-barefail`, engine harness) no longer exist;
+    `test-links.tex` is the only committed harness.
+  - **Bug fixed: Song of Songs tooltips** — `bible.json` keys the book under
+    its ESV title `Song of Solomon`, but the lookup candidates for `Song` /
+    `Sgs` / `Song of Songs` never included that spelling, so every Song of
+    Songs tooltip fell back to the navigation label (verified broken against
+    the live engine before the fix). Fix in `bibleref-extra.lua`: `Sgs` added
+    to the book table (line 131), `Song of Solomon` → `Song of Songs` added
+    as a full-name alias (line 132), and a new `FULL_ALIASES` table makes
+    verse lookups for the canonical name also try `Song of Solomon`
+    (lines 139-141, used at 523 and 644). Verified after the fix: `Song
+    2:10`, `Sgs 2:10`, `Song of Songs 2:10` and `Song of Solomon 2:10` all
+    return the verse text; `Gen 1:1` unaffected.
 - **2026-11-27** — Tooltips show the actual verse text:
   - `bible.json` (31,085 ESV verse texts, all 52 canonical books, 4.6 MB) is
     now the primary verse source; `resolve_json_path` tries it first, then

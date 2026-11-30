@@ -5,10 +5,13 @@ in \\bref{...}, merging a run of references into a single \\bref.
 
 Conservative by design: a string is only wrapped when it is anchored by a
 known book token.  Content already inside \\bref{...}, \\bref*{...},
-\\qref{...}, \\textit{...} or \\label{...}, or inside a TeX line comment, is
-never touched (override comments with --no-comments), and a bare chapter:verse
-with no preceding book is never wrapped on its own by default.  A book
-preceded by a numeral ('4 Ezra') is not treated as the canonical book.
+\\qref{...}, \\textit{...} or \\label{...}, inside a TeX line comment, or
+inside the braced argument of another command, is never touched by default
+(open comments up with --wrap-in-comments, other commands with
+--wrap-in-commands; \\footnote is typeset body copy and is always wrappable),
+and a bare chapter:verse with no preceding book is never wrapped on its own by
+default.  A book preceded by a numeral ('4 Ezra') is not treated as the
+canonical book.
 
 Optional behaviours, all off by default:
   --with-plausibility-check   reject a book-anchored string (or an orphaned
@@ -18,30 +21,79 @@ Optional behaviours, all off by default:
                               this gate is opt-in.
   --wrap-orphaned-references  also wrap bookless 'ch:vv' refs, inheriting the
                               last book mentioned in the current or previous
-                              paragraph(s) (--orphaned-paragraphs N).  These are
-                              ALWAYS wrapped in the starred form
-                              \\bref*{<book> <ref>}; if no book is in scope the
-                              ref is silently left alone.  A ref directly
-                              preceded by an all-caps source acronym (WCF 3:1)
-                              or a Qumran mark is never orphan-wrapped.
-  --protect-all-commands      never wrap a ref inside the braced argument of
-                              any \\command{...}, except \\footnote{...}
-                              (\\label is always protected, even without this).
+                              paragraph(s) (--orphaned-paragraphs N).  These
+                              become \\bref*{<book> <ref>}; if no book is in
+                              scope the ref is silently left alone.  A ref
+                              directly preceded by an all-caps source acronym
+                              (WCF 3:1) or a Qumran mark is never orphan-
+                              wrapped.
+
+                              Orphaned candidates go through the CONFIRMATION
+                              FLOW described below; --auto-accept restores the
+                              old blind wrap-everything behaviour.
+  --wrap-in-commands          also wrap refs inside the braced argument of
+                              \\command{...} (off by default: command arguments
+                              are never touched; \\footnote is always wrappable
+                              and \\label is always protected).
+  --wrap-in-comments          also wrap refs inside TeX line comments (off by
+                              default: '%' comments are never touched).
+
+Confirmation flow for orphaned candidates (book-anchored refs are never
+confirmed -- they stay fully automatic):
+  Every candidate is given a stable identity (its file plus a local context
+  window that is unaffected by wrapping of nearby refs) and checked against
+  a decision log, a JSON file (--review-file, default .bref-review.json):
+    - already "accept"  -> wrapped automatically, never re-asked
+    - already "reject"  -> left alone, never re-proposed
+    - already "correct" -> wrapped with the user-typed book
+    - new / "pending"   -> confirmed interactively when stdin is a TTY
+                           (keys below), otherwise recorded as "pending"
+                           for a later decision.
+  New candidates are shown in batches of five: a table of the batch
+  (# | line | ref | proposed book | text, where text is 50 chars before the
+  ref and 20 chars after), then each item is queried one at a time,
+  reproducing its own table row.  Keys per item:
+    a  accept the proposed book        (bare Return = accept, the default)
+    r  reject -- leave the ref bare
+    e  edit the book for this item only
+    A  accept all remaining items in the batch (proposed books)
+    E  edit the book for all remaining items in the batch
+    s  skip the rest -- stop asking, keep decisions made so far
+    q  quit -- same as s, exit status 130 (Ctrl-C does the same)
+  Decisions are applied on the run they are made -- there is no separate
+  "apply" step and no re-run is needed to take effect.  The log is kept with
+  the full details (file, line, ref, proposed book, snippet, your decision)
+  so you can re-run, audit, or undo later.  Useful flags:
+    --interactive / --no-interactive   force the prompt on / off
+    --auto-accept                      wrap every orphan, no log, no prompts
+    --reset-review                     discard the log and start a fresh review
 
 Usage:
     python3 wrap_brefs.py FILE.tex                 # write FILE.wrapped.tex
     python3 wrap_brefs.py FILE.tex --inplace       # modify FILE in place
     python3 wrap_brefs.py FILE.tex --dry-run       # report only, change nothing
     python3 wrap_brefs.py DIR/                     # process every .tex in DIR
-    python3 wrap_brefs.py FILE.tex --no-comments   # also wrap refs in % comments
+    python3 wrap_brefs.py FILE.tex --wrap-in-comments
+                                   # also wrap refs in % comments
+    python3 wrap_brefs.py FILE.tex --wrap-orphaned-references
+                                   # confirm each new orphan (interactive on TTY)
+    python3 wrap_brefs.py FILE.tex --wrap-orphaned-references --no-interactive
+                                   # log new orphans as pending, apply remembered
+    python3 wrap_brefs.py FILE.tex --wrap-orphaned-references --auto-accept
+                                   # legacy: wrap every orphan without review
 
-Exit status: 0 on success (even if nothing was wrapped), 1 on error.
+Exit status: 0 on success (even if nothing was wrapped), 1 on error,
+             130 if a review is quit (q or Ctrl-C; decisions made so far are
+             kept in the review file).
 """
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import sys
+from datetime import datetime, timezone
 
 # ---------------------------------------------------------------------------
 # Book list -- curated to AVOID false positives.
@@ -321,9 +373,10 @@ def _brace_end(text, open_idx):
     return None
 
 
-# Command names whose braced argument must NEVER be treated as protected
-# even under --protect-all-commands: footnote text is typeset body copy and
-# is exactly where the author wants references wrapped.
+# Command names whose braced argument is NEVER treated as protected, even
+# when command-arg protection is active (i.e. unless --wrap-in-commands):
+# footnote text is typeset body copy and is exactly where the author wants
+# references wrapped.
 _ALLCMD_EXCLUDE = frozenset({"footnote"})
 
 
@@ -442,8 +495,9 @@ def _orphan_preceded_ok(text, s):
     return True
 
 
-def _last_book_before(text, pos, win_start, comment_spans):
-    """The last book token before `pos` (scanning from `win_start`), or None.
+def _last_book_before_pos(text, pos, win_start, comment_spans):
+    """(book, offset) of the last book token before `pos` (scanning from
+    `win_start`), or None.
 
     Book tokens inside \\bref{...}/\\bref*{...} count as mentions (they are
     explicit in the text); book tokens inside TeX comments do not.
@@ -452,16 +506,27 @@ def _last_book_before(text, pos, win_start, comment_spans):
     for m in _ANYBOOK_TOKEN_RE.finditer(text, win_start, pos):
         if _overlaps(m.span(), comment_spans):
             continue
-        best = m.group().rstrip(".")
+        best = (m.group().rstrip("."), m.start())
     return best
 
 
-def wrap_text(text, protect_comments=True, plausibility=False,
-              wrap_orphaned=False, orphaned_paragraphs=1,
-              protect_all_commands=False):
-    """Return (new_text, wraps).
+def _last_book_before(text, pos, win_start, comment_spans):
+    """The last book token before `pos`, or None (no offset)."""
+    hit = _last_book_before_pos(text, pos, win_start, comment_spans)
+    return hit[0] if hit else None
 
-    Each wrap is a dict:
+
+def discover(text, protect_comments=True, plausibility=False,
+             wrap_orphaned=False, orphaned_paragraphs=1,
+             protect_all_commands=True):
+    """Find the wraps WITHOUT applying them.  Returns (anchored, orphans).
+
+    anchored: book-anchored wraps (kind "bref"), in file order.
+    orphans:  orphaned candidates (kind "bref*"), in file order; each also
+              carries book_pos (offset of the inherited book token),
+              inherited_where ("this paragraph" / "an earlier paragraph")
+              and para_start / para_end.
+    Common wrap fields:
         kind    "bref"  -- book-anchored string, wrapped as \\bref{<text>}
                 "bref*" -- orphaned ref, wrapped as \\bref*{<book> <text>}
         start   offset of the first char of the original match
@@ -474,7 +539,7 @@ def wrap_text(text, protect_comments=True, plausibility=False,
     comments = _comment_spans(text) if protect_comments else []
 
     paras = _split_paragraphs(text)
-    wraps = []
+    anchored = []
     anchored_spans = []
 
     # Pass 1: book-anchored strings -> \bref{...}
@@ -489,11 +554,12 @@ def wrap_text(text, protect_comments=True, plausibility=False,
                 continue                 # implausible chapter = page number
             first = _ANYBOOK_TOKEN_RE.search(inner)
             book = first.group().rstrip(".") if first else ""
-            wraps.append({"kind": "bref", "start": span[0], "end": span[1],
-                          "book": book, "text": inner})
+            anchored.append({"kind": "bref", "start": span[0], "end": span[1],
+                             "book": book, "text": inner})
             anchored_spans.append(span)
 
     # Pass 2: orphaned (bookless) refs -> \bref*{<inherited book> <ref>}
+    orphans = []
     if wrap_orphaned:
         for idx, (ps, pe) in enumerate(paras):
             para = text[ps:pe]
@@ -505,15 +571,26 @@ def wrap_text(text, protect_comments=True, plausibility=False,
                     continue            # carry-over of an anchored string
                 if not _orphan_preceded_ok(text, s):
                     continue
-                book = _last_book_before(text, s, win_start, comments)
-                if book is None:
+                inherited = _last_book_before_pos(text, s, win_start, comments)
+                if inherited is None:
                     continue            # nothing to inherit: silent no-match
+                book, book_pos = inherited
                 if plausibility and not _check_segment(book, m.group(0)):
                     continue
-                wraps.append({"kind": "bref*", "start": s, "end": e,
-                              "book": book, "text": m.group(0)})
+                where = "this paragraph" if ps <= book_pos < pe \
+                        else "an earlier paragraph"
+                orphans.append({"kind": "bref*", "start": s, "end": e,
+                                "book": book, "text": m.group(0),
+                                "book_pos": book_pos,
+                                "inherited_where": where,
+                                "para_start": ps, "para_end": pe})
 
-    # Apply in reverse so earlier positions stay valid.
+    return anchored, orphans
+
+
+def apply_wraps(text, wraps):
+    """Insert the given wraps (applied in reverse so earlier offsets stay
+    valid)."""
     out = text
     for w in sorted(wraps, key=lambda w: w["start"], reverse=True):
         if w["kind"] == "bref":
@@ -521,60 +598,459 @@ def wrap_text(text, protect_comments=True, plausibility=False,
         else:
             rep = r"\bref*{" + w["book"] + " " + w["text"] + "}"
         out = out[:w["start"]] + rep + out[w["end"]:]
+    return out
 
-    return out, list(reversed(wraps))
+
+def wrap_text(text, protect_comments=True, plausibility=False,
+              wrap_orphaned=False, orphaned_paragraphs=1,
+              protect_all_commands=True):
+    """Return (new_text, wraps) -- discovery plus blind application of every
+    candidate (the pre-confirmation behaviour; kept for compatibility)."""
+    anchored, orphans = discover(
+        text, protect_comments=protect_comments, plausibility=plausibility,
+        wrap_orphaned=wrap_orphaned, orphaned_paragraphs=orphaned_paragraphs,
+        protect_all_commands=protect_all_commands)
+    wraps = anchored + orphans
+    return apply_wraps(text, wraps), list(reversed(wraps))
+
+
+# ---------------------------------------------------------------------------
+# Stable candidate identity + decision log (the "review file").
+#
+# The JSON log has the shape:
+#   {"version": 1, "candidates": [ {id, path, line, start, end, refText,
+#     proposedBook, inheritedWhere, snippet, decision, correctedBook,
+#     decidedBy, createdAt, updatedAt} ]}
+#
+# decision: "pending"  -- recorded, not yet judged
+#           "accept"   -- wrap with proposedBook
+#           "reject"   -- leave bare; never re-proposed
+#           "correct"  -- wrap with correctedBook (a user-typed book token)
+# ---------------------------------------------------------------------------
+
+REVIEW_VERSION = 1
+DEFAULT_REVIEW_FILE = ".bref-review.json"
+_SNIPPET_WINDOW = 120
+
+# Wrapping commands whose spans are stripped (inner text kept) when computing
+# a candidate's identity window, so that an orphan candidate's id does not
+# change just because a neighbouring reference got wrapped in an earlier run.
+_WRAP_CMDS = ("\\bref*", "\\bref", "\\qref")
+
+
+def _clean_slice(text, a, b):
+    """text[a:b] with \\bref{...} / \\bref*{...} / \\qref{...} spans replaced
+    by their inner text (i.e. 'unwrapped').  Other content is untouched."""
+    out = []
+    i = a
+    n = len(text)
+    while i < b:
+        if text[i] == "\\":
+            handled = False
+            for cmd in _WRAP_CMDS:
+                if text.startswith(cmd, i):
+                    j = i + len(cmd)
+                    if j < n and text[j] == "{":
+                        k = _brace_end(text, j)
+                        if k is not None:
+                            out.append(text[j + 1:k])
+                            i = k + 1
+                            handled = True
+                            break
+            if not handled:
+                out.append(text[i])
+                i += 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _candidate_window(text, s, e):
+    """The candidate's own TeX line, 'unwrapped' (see _clean_slice).
+
+    A line (not a fixed char count) is used so the window is immune to
+    offset drift: wrapping or editing text ELSEWHERE on the line changes the
+    raw offsets but not the cleaned line content.
+    """
+    ls = text.rfind("\n", 0, s) + 1
+    le = text.find("\n", e)
+    if le == -1:
+        le = len(text)
+    return _clean_slice(text, ls, le)
+
+
+def _candidate_id(path, text, s, e):
+    """Stable identity of an orphan candidate.
+
+    sha256 over the absolute file path and the candidate's own TeX line,
+    with already-wrapped refs 'unwrapped' (see _clean_slice).  Because the
+    window is the whole line, the id survives wrapping of nearby refs on that
+    line; it changes only if the candidate's own line was edited -- which is
+    exactly when re-confirmation is wanted.
+    """
+    h = hashlib.sha256()
+    h.update(os.path.abspath(path).encode("utf-8"))
+    h.update(b"\x1f")
+    h.update(_candidate_window(text, s, e).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _load_review(path):
+    """Return { (abs_path, id): record } from the log; {} if absent/bad."""
+    by_key = {}
+    if not path or not os.path.isfile(path):
+        return by_key
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        print(f"warning: cannot read review file {path}: {exc}",
+              file=sys.stderr)
+        return by_key
+    for rec in data.get("candidates", []):
+        if not isinstance(rec, dict):
+            continue
+        p, i = rec.get("path"), rec.get("id")
+        if isinstance(p, str) and isinstance(i, str):
+            by_key[(os.path.abspath(p), i)] = rec
+    return by_key
+
+
+def _save_review(path, by_key):
+    recs = sorted(by_key.values(),
+                  key=lambda r: (r.get("path", ""), r.get("id", "")))
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"version": REVIEW_VERSION, "candidates": recs},
+                  f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def _new_record(path, text, cand):
+    s, e = cand["start"], cand["end"]
+    a = max(0, s - _SNIPPET_WINDOW)
+    b = min(len(text), e + _SNIPPET_WINDOW)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return {
+        "id": _candidate_id(path, text, s, e),
+        "path": os.path.abspath(path),
+        "line": 1 + text.count("\n", 0, s),
+        "start": s,
+        "end": e,
+        "refText": cand["text"],
+        "proposedBook": cand["book"],
+        "inheritedWhere": cand["inherited_where"],
+        "snippet": _clean_slice(text, a, b).replace("\n", " / "),
+        "decision": "pending",
+        "correctedBook": None,
+        "decidedBy": None,
+        "createdAt": now,
+        "updatedAt": now,
+    }
+
+
+def _decide(rec, decision, corrected_book):
+    rec["decision"] = decision
+    rec["correctedBook"] = corrected_book
+    rec["decidedBy"] = "user"
+    rec["updatedAt"] = datetime.now(timezone.utc).isoformat(
+        timespec="seconds")
+
+
+def _orphan_wrap(cand, book):
+    return {"kind": "bref*", "start": cand["start"], "end": cand["end"],
+            "book": book, "text": cand["text"]}
+
+
+REVIEW_BATCH = 5          # candidates shown/queried per batch
+_TEXT_BEFORE = 50         # chars of context shown before the ref
+_TEXT_AFTER = 20          # ...and after it
+
+
+def _candidate_text(text, s, e):
+    """Context for a candidate: _TEXT_BEFORE chars before the ref, the ref
+    itself, and _TEXT_AFTER chars after it (newlines flattened)."""
+    a = max(0, s - _TEXT_BEFORE)
+    b = min(len(text), e + _TEXT_AFTER)
+    snippet = text[a:b].replace("\n", " ")
+    return ("…" if a else "") + snippet + ("…" if b < len(text) else "")
+
+
+def _print_batch_table(batch, offset, n, text):
+    """Print one batch (<= REVIEW_BATCH) of candidates as a grid:
+    # | line | ref | proposed book | text."""
+    headers = ("#", "line", "ref", "proposed book", "text")
+    rows = []
+    for j, (cand, _rec) in enumerate(batch):
+        line = 1 + text.count("\n", 0, cand["start"])
+        rows.append((str(offset + j + 1), str(line), cand["text"],
+                     cand["book"],
+                     _candidate_text(text, cand["start"], cand["end"])))
+    widths = [max(len(h), max((len(r[c]) for r in rows), default=0))
+              for c, h in enumerate(headers)]
+
+    def fmt(cells):
+        return ("|" + "|".join(" " + c.ljust(w) for c, w in zip(cells, widths))
+                + "|")
+
+    batch_no = offset // REVIEW_BATCH + 1
+    n_batches = (n + REVIEW_BATCH - 1) // REVIEW_BATCH
+    last = min(offset + REVIEW_BATCH, n)
+    print(f"\n[batch {batch_no} of {n_batches}]  items {offset + 1}-{last} of {n}")
+    print(fmt(headers))
+    print("|" + "|".join("-" * (w + 2) for w in widths) + "|")
+    for r in rows:
+        print(fmt(r))
+
+
+_CANCEL = object()        # sentinel: user bailed out of the book prompt
+
+
+def _prompt_candidate(item_no, n, cand, text, batch_remaining):
+    """Ask one interactive question.  Returns (action, corrected_book).
+
+    action: "accept" | "reject" | "correct" | "accept_all" | "correct_all"
+            | "skip_rest" | "quit"
+    """
+    s, e = cand["start"], cand["end"]
+    line = 1 + text.count("\n", 0, s)
+    # Reproduce the item's table row: # | line | ref | proposed book | text.
+    print(f"\n  [{item_no}/{n}]  {line}  {cand['text']}  {cand['book']}")
+    print(f'     "{_candidate_text(text, s, e)}"')
+    while True:
+        try:
+            raw = input(f"  accept (a) / reject (r) / edit book (e) / "
+                        f"accept all {batch_remaining} (A) / "
+                        f"edit book for all {batch_remaining} (E) / "
+                        "skip rest (s) / quit (q)? [a] ").strip()
+        except EOFError:
+            return "skip_rest", None
+        low = raw.lower()
+        if raw == "A" or low in ("all", "acceptall", "accept all",
+                                "accept-all"):
+            return "accept_all", None
+        if not low:
+            low = "a"
+        if low in ("a", "accept", "y", "yes"):
+            return "accept", None
+        if low in ("r", "reject", "n", "no"):
+            return "reject", None
+        if low in ("s", "skip", "skiprest", "skip rest", "skip-rest"):
+            return "skip_rest", None
+        if low in ("q", "quit", "x", "exit"):
+            return "quit", None
+        if raw == "E" or low in ("editall", "edit all", "edit-all",
+                                "bookall", "book all", "book-all"):
+            tok = _ask_book(cand)
+            if tok is _CANCEL:
+                continue                  # back to the main question
+            if tok is None:
+                return "skip_rest", None  # EOF
+            return "correct_all", tok
+        if low in ("e", "edit", "b", "book"):
+            tok = _ask_book(cand)
+            if tok is _CANCEL:
+                continue                  # back to the main question
+            if tok is None:
+                return "skip_rest", None  # EOF
+            return "correct", tok
+        # anything else: ask again
+
+
+def _ask_book(cand):
+    """Ask for a corrected book token.  Returns the token, _CANCEL if the
+    user bailed out, or None on EOF."""
+    while True:
+        try:
+            tok = input(f"  book token [proposed: {cand['book']},"
+                        " cancel]? ").strip()
+        except EOFError:
+            return None
+        if tok.lower() in ("cancel", "c", "q"):
+            return _CANCEL
+        tok = tok.rstrip(".")
+        if tok in _BOOKS or _QUMRAN_TOKEN_RE.match(tok):
+            return tok
+        print("  not a recognised book token (try '2 Peter', '1QS',"
+              " '4Q413') -- again, or 'cancel'.")
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
-def _process_file(path, inplace, dry_run, verbose, protect_comments=True,
-                  plausibility=False, wrap_orphaned=False,
-                  orphaned_paragraphs=1, protect_all_commands=False):
+def _process_file(path, inplace, dry_run, verbose, review_file=None,
+                  interactive=None, auto_accept=False,
+                  protect_comments=True, plausibility=False,
+                  wrap_orphaned=False, orphaned_paragraphs=1,
+                  protect_all_commands=True):
+    """Process one file through the confirmation flow.
+
+    Returns (wraps_applied, quit_requested).  `interactive` is True/False to
+    force, or None for auto (prompt iff stdin is a TTY).
+    """
     with open(path, encoding="utf-8") as f:
         text = f.read()
-    new_text, wraps = wrap_text(
+
+    anchored, orphans = discover(
         text, protect_comments=protect_comments, plausibility=plausibility,
         wrap_orphaned=wrap_orphaned,
         orphaned_paragraphs=orphaned_paragraphs,
         protect_all_commands=protect_all_commands)
-    changed = new_text != text
-    n_plain = sum(1 for w in wraps if w["kind"] == "bref")
-    n_star = len(wraps) - n_plain
 
-    if verbose and wraps:
-        if n_plain:
-            print(f"  book-anchored (\\bref): {n_plain}")
-            for w in wraps:
-                if w["kind"] == "bref":
-                    print(f"    + {w['text'].replace(chr(10), '\\n')}")
-        if n_star:
-            print(f"  orphaned, inherited (\\bref*): {n_star}")
-            for w in wraps:
-                if w["kind"] == "bref*":
-                    print(f"    + \\bref*{{{w['book']} {w['text']}}}"
-                          f"   [inherited {w['book']}]")
+    by_key = {} if auto_accept else _load_review(review_file)
+    log_changed = False
+    accepted = []
+    n_remembered_acc = n_remembered_rej = 0
+    quit_requested = False
 
-    if dry_run:
-        print(f"{path}: {len(wraps)} reference(s) would be wrapped "
-              f"({n_plain} book-anchored, {n_star} orphaned/inherited)")
-        return len(wraps)
+    try:
+        if verbose and anchored:
+            print(f"  book-anchored (\\bref): {len(anchored)}")
+            for w in anchored:
+                print(f"    + {w['text'].replace(chr(10), '\\n')}")
 
-    if changed and not inplace:
-        out = os.path.splitext(path)[0] + ".wrapped" + os.path.splitext(path)[1]
-        with open(out, "w", encoding="utf-8") as f:
-            f.write(new_text)
-        print(f"{path}: wrote {out} "
-              f"({n_plain} book-anchored, {n_star} orphaned)")
-    elif changed:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(new_text)
-        print(f"{path}: updated in place "
-              f"({n_plain} book-anchored, {n_star} orphaned)")
-    else:
-        print(f"{path}: nothing to wrap")
+        # Resolve each orphaned candidate against the decision log.
+        fresh = []                     # (candidate, record) needing a decision
+        for cand in orphans:
+            if auto_accept:
+                accepted.append(_orphan_wrap(cand, cand["book"]))
+                n_remembered_acc += 1
+                continue
+            key = (os.path.abspath(path),
+                   _candidate_id(path, text, cand["start"], cand["end"]))
+            rec = by_key.get(key)
+            if rec is not None and rec.get("decision") == "accept":
+                accepted.append(_orphan_wrap(cand, cand["book"]))
+                n_remembered_acc += 1
+            elif rec is not None and rec.get("decision") == "correct":
+                accepted.append(_orphan_wrap(
+                    cand, rec.get("correctedBook") or cand["book"]))
+                n_remembered_acc += 1
+            elif rec is not None and rec.get("decision") == "reject":
+                n_remembered_rej += 1
+            else:
+                if rec is None:
+                    rec = _new_record(path, text, cand)
+                    by_key[key] = rec
+                    log_changed = True
+                fresh.append((cand, rec))
 
-    return len(wraps)
+        n_new = len(fresh)
+        want_prompt = (interactive is True) or \
+            (interactive is None and not dry_run and sys.stdin.isatty())
+        if n_new:
+            if dry_run:
+                print(f"  orphaned: {n_new} new (would be reviewed),"
+                      f" {n_remembered_acc} remembered-accept,"
+                      f" {n_remembered_rej} remembered-reject")
+            elif want_prompt:
+                print(f"  reviewing {n_new} new orphaned candidate(s)"
+                      f" ({n_remembered_acc} already accepted,"
+                      f" {n_remembered_rej} already rejected)")
+            elif n_remembered_acc + n_remembered_rej:
+                print(f"  {n_remembered_acc} remembered-accept,"
+                      f" {n_remembered_rej} remembered-reject")
+            else:
+                where = f" in {review_file}" if review_file else ""
+                print(f"  {n_new} new orphaned candidate(s) recorded as"
+                      f" pending{where}")
+
+        if want_prompt and n_new:
+            n = len(fresh)
+            i = 0
+            while i < n:
+                batch = fresh[i:i + REVIEW_BATCH]
+                _print_batch_table(batch, i, n, text)
+                resume = i + len(batch)      # default: continue at next batch
+                stop_all = False
+                for j, (cand, rec) in enumerate(batch):
+                    action, corrected = _prompt_candidate(
+                        i + j + 1, n, cand, text, len(batch) - j)
+                    if action == "quit":
+                        quit_requested = True
+                        stop_all = True
+                        break
+                    if action == "skip_rest":
+                        stop_all = True
+                        break
+                    if action == "accept_all":
+                        # Accept this item and every remaining one in the batch.
+                        for k in range(j, len(batch)):
+                            c2, r2 = batch[k]
+                            _decide(r2, "accept", None)
+                            accepted.append(_orphan_wrap(c2, c2["book"]))
+                        log_changed = True
+                        if review_file and not dry_run:
+                            _save_review(review_file, by_key)
+                        break                  # resume = i + len(batch)
+                    if action == "correct_all":
+                        # Correct this item and every remaining one in the
+                        # batch to the same book.
+                        for k in range(j, len(batch)):
+                            c2, r2 = batch[k]
+                            _decide(r2, "correct", corrected)
+                            accepted.append(_orphan_wrap(c2, corrected))
+                        log_changed = True
+                        if review_file and not dry_run:
+                            _save_review(review_file, by_key)
+                        break                  # resume = i + len(batch)
+                    if action == "accept":
+                        _decide(rec, "accept", None)
+                        accepted.append(_orphan_wrap(cand, cand["book"]))
+                    elif action == "reject":
+                        _decide(rec, "reject", None)
+                    elif action == "correct":
+                        _decide(rec, "correct", corrected)
+                        accepted.append(_orphan_wrap(cand, corrected))
+                    log_changed = True
+                    if review_file and not dry_run:
+                        _save_review(review_file, by_key)
+                if stop_all:
+                    break
+                i = resume
+
+        n_pending = sum(1 for _c, r in fresh
+                        if r.get("decision") == "pending")
+        n_acc = len(accepted)
+
+        if dry_run:
+            msg = (f"{path}: {len(anchored)} book-anchored + {n_acc} "
+                   f"orphaned reference(s) would be wrapped")
+            if n_pending:
+                msg += f" ({n_pending} orphan(s) pending decision)"
+            print(msg)
+            return len(anchored) + n_acc, False
+
+        if quit_requested:
+            print(f"{path}: review ended -- no file written "
+                  f"(decisions made so far saved to the review file)")
+            return 0, True
+
+        wraps = anchored + accepted
+        new_text = apply_wraps(text, wraps) if wraps else text
+        tail = f", {n_pending} pending" if n_pending else ""
+        if wraps and not inplace:
+            out = (os.path.splitext(path)[0] + ".wrapped"
+                   + os.path.splitext(path)[1])
+            with open(out, "w", encoding="utf-8") as f:
+                f.write(new_text)
+            print(f"{path}: wrote {out} "
+                  f"({len(anchored)} book-anchored, {n_acc} orphaned{tail})")
+        elif wraps:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(new_text)
+            print(f"{path}: updated in place "
+                  f"({len(anchored)} book-anchored, {n_acc} orphaned{tail})")
+        elif n_pending:
+            print(f"{path}: nothing to wrap yet "
+                  f"({n_pending} orphan(s) pending decision in {review_file})")
+        else:
+            print(f"{path}: nothing to wrap")
+
+        return len(anchored) + n_acc, quit_requested
+    finally:
+        if review_file and log_changed and not dry_run:
+            _save_review(review_file, by_key)
 
 
 def main(argv=None):
@@ -588,7 +1064,7 @@ def main(argv=None):
                     help="report what would be wrapped, change nothing")
     ap.add_argument("--verbose", "-v", action="store_true",
                     help="print each wrapped reference")
-    ap.add_argument("--no-comments", action="store_true",
+    ap.add_argument("--wrap-in-comments", action="store_true",
                     help="also wrap references inside TeX line comments "
                          "(by default, '%%' comments are never touched)")
     ap.add_argument("--with-plausibility-check", action="store_true",
@@ -605,14 +1081,37 @@ def main(argv=None):
                     help="how many PREVIOUS paragraphs to search for an "
                          "inherited book (default: 1; 0 = current paragraph "
                          "only)")
-    ap.add_argument("--protect-all-commands", action="store_true",
-                    help="never wrap refs inside the braced argument of any "
-                         "\\command{...}, except \\footnote{...}; \\label is "
-                         "always protected even without this flag")
+    ap.add_argument("--wrap-in-commands", action="store_true",
+                    help="wrap refs inside the braced argument of \\command{...} "
+                         "(by default, command arguments are never touched; "
+                         "\\footnote is typeset body copy and is always "
+                         "wrappable; \\label is always protected)")
+    # Confirmation-flow flags (orphaned candidates only).
+    ap.add_argument("--review-file", default=DEFAULT_REVIEW_FILE,
+                    metavar="PATH",
+                    help="decision log for orphaned candidates "
+                         "(default: .bref-review.json)")
+    ap.add_argument("--reset-review", action="store_true",
+                    help="discard the existing decision log and start a "
+                         "fresh review")
+    ap.add_argument("--interactive", dest="interactive", default=None,
+                    action="store_const", const=True,
+                    help="always confirm new orphaned candidates "
+                         "interactively (even without a TTY)")
+    ap.add_argument("--no-interactive", dest="interactive", default=None,
+                    action="store_const", const=False,
+                    help="never prompt; new orphaned candidates are recorded "
+                         "as pending in the review file")
+    ap.add_argument("--auto-accept", action="store_true",
+                    help="legacy behaviour: wrap every orphaned candidate "
+                         "automatically, no review file, no prompts")
     args = ap.parse_args(argv)
 
     if args.orphaned_paragraphs < 0:
         ap.error("--orphaned-paragraphs must be >= 0")
+
+    if args.reset_review and os.path.isfile(args.review_file):
+        os.remove(args.review_file)
 
     files = []
     for p in args.paths:
@@ -631,17 +1130,30 @@ def main(argv=None):
         return 1
 
     total = 0
-    for f in files:
-        try:
-            total += _process_file(
-                f, args.inplace, args.dry_run, args.verbose,
-                protect_comments=not args.no_comments,
-                plausibility=args.with_plausibility_check,
-                wrap_orphaned=args.wrap_orphaned_references,
-                orphaned_paragraphs=args.orphaned_paragraphs,
-                protect_all_commands=args.protect_all_commands)
-        except Exception as exc:  # keep going on per-file errors
-            print(f"error processing {f}: {exc}", file=sys.stderr)
+    try:
+        for f in files:
+            try:
+                n, quit_requested = _process_file(
+                    f, args.inplace, args.dry_run, args.verbose,
+                    review_file=args.review_file,
+                    interactive=args.interactive,
+                    auto_accept=args.auto_accept,
+                    protect_comments=not args.wrap_in_comments,
+                    plausibility=args.with_plausibility_check,
+                    wrap_orphaned=args.wrap_orphaned_references,
+                    orphaned_paragraphs=args.orphaned_paragraphs,
+                    protect_all_commands=not args.wrap_in_commands)
+                total += n
+                if quit_requested:
+                    print("stopping -- remaining file(s) not processed",
+                          file=sys.stderr)
+                    return 130
+            except Exception as exc:  # keep going on per-file errors
+                print(f"error processing {f}: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("\ninterrupted -- decisions made so far saved to the review "
+              "file", file=sys.stderr)
+        return 130
 
     if args.dry_run:
         print(f"\n{total} reference(s) across {len(files)} file(s)")

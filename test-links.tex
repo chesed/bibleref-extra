@@ -5,11 +5,11 @@
 % colourlinks=true -- the package's group-local \hypersetup{hidelinks} must
 % neutralise the styling.
 %
-% Build in a sandbox that shadows the installed tree:
-%   cd /tmp/opencode/brx_new   (has local copies of .sty/.lua/.json)
+% Build from the repo directory, which carries its own .sty/.lua/.json
+% (the package's user tree is /home/tommy/texmf):
 %   lualatex -interaction=nonstopmode -halt-on-error test-links.tex
 %
-% Verification (qpdf, see AGENT_INSTRUCTIONS_NEXT.md §8/§9):
+% Verification (qpdf):
 %   * one /Subtype /Link annotation per list item, with the expected /URI
 %   * one /Subtype /Widget annotation per item, /TU = verse text (UTF-16BE)
 %   * semicolons, spaces and cf. outside the link rectangles
