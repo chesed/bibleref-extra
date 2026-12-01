@@ -6,8 +6,7 @@ cite pseudepigraphal, **Qumran**, and patristic texts inline with the same
 under proper headings (e.g. **Qumran**) exactly like any other book.
 
 Every citation is **also** a clickable PDF hyperlink — styled as **plain text**
-(no colour, underline, or box, even under `colorlinks=true`) — and a **PDF hover
-tooltip** showing the verse text. Each item in a list gets its own independent
+ — and a **PDF hover tooltip** showing the verse text. Each item in a list gets its own independent
 link and tooltip; the semicolons, spaces, and `cf.` prefixes stay plain text
 outside the link rectangles.
 
